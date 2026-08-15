@@ -331,7 +331,7 @@ jobs:
             exit 1
         }
         $marker = "hello-marker-$(Get-Random)"
-        $resp = Invoke-WebRequest "http://localhost/status/200" -Headers @{ "X-CRS-Test" = $marker } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+        $resp = Invoke-WebRequest "http://localhost/?probe=1" -Headers @{ "X-CRS-Test" = $marker } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
         if ($resp.StatusCode -ne 200) { Write-Error "Probe returned $($resp.StatusCode)"; exit 1 }
         Start-Sleep -Seconds 2
 
