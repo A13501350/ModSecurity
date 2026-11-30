@@ -424,47 +424,8 @@ jobs:
             Write-Host "Reverse proxy probe error: $($_.Exception.Message)"
         }
 
-    - name: Test duplicate request headers
-      shell: pwsh
-      run: |
-        $testDir = "${{ github.workspace }}\iis\tests\duplicate-headers"
-        $goBinPath = ""
-        if ($env:GOBIN) {
-            $goBinPath = $env:GOBIN
-        } elseif ($env:GOPATH) {
-            $goBinPath = Join-Path $env:GOPATH "bin"
-        } else {
-            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
-        }
-
-        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900010" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
-        $ftwExit = $LASTEXITCODE
-        Write-Host "go-ftw exit code: $ftwExit"
-
-        # Evidence only: print the request line and both X-Test lines of the
-        # last logged GET / transaction (the denied duplicate-header request).
-        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
-        if (Test-Path -LiteralPath $auditLogPath) {
-            $lines = @(Get-Content -LiteralPath $auditLogPath)
-            $requestLine = -1
-            for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-                if ($lines[$i] -match '^GET / HTTP/1\.1$') { $requestLine = $i; break }
-            }
-            if ($requestLine -ge 0) {
-                Write-Host "--- audit log: duplicate X-Test transaction ---"
-                Write-Host $lines[$requestLine]
-                for ($j = $requestLine + 1; $j -lt $lines.Count -and $lines[$j] -ne ''; $j++) {
-                    if ($lines[$j] -match '^X-Test: ') { Write-Host $lines[$j] }
-                }
-            } else {
-                Write-Host "No 'GET / HTTP/1.1' request line found in the audit log"
-            }
-        }
-        exit $ftwExit
-
-    # Diagnostic only and never allowed to fail the job: determines whether
-    # HTTP.SYS rejects, merges, or forwards duplicate known headers
-    # (Content-Type, Content-Length, Transfer-Encoding) to the connector.
+    # Diagnostic only and never allowed to fail the job: records what HTTP.SYS
+    # does with duplicate headers before and after ModSecurity sees them.
     - name: Diagnose duplicate known headers
       shell: pwsh
       continue-on-error: true
@@ -513,16 +474,80 @@ jobs:
         $contentLengthAndTe = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nX-CRS-Test: diag-cl-te`r`nContent-Length: 3`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n3`r`na=1`r`n0`r`n`r`n"
         Send-RawRequest -Name "Content-Length + Transfer-Encoding" -Request $contentLengthAndTe
 
+        # Same bytes as the FTW case, without a marker, to see the raw status.
+        $duplicateXTest = "GET / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-Test: one`r`nX-Test: two`r`nConnection: close`r`n`r`n"
+        Send-RawRequest -Name "duplicate X-Test (no marker)" -Request $duplicateXTest
+
+        # And again with a marker so the transaction is written to the audit log.
+        $duplicateXTestMarked = "GET / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-x-test`r`nX-Test: one`r`nX-Test: two`r`nConnection: close`r`n`r`n"
+        Send-RawRequest -Name "duplicate X-Test (marked)" -Request $duplicateXTestMarked
+
         Start-Sleep -Seconds 2
         $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
         if (Test-Path -LiteralPath $auditLogPath) {
             Write-Host "--- audit log tail (headers as ModSecurity received them) ---"
-            Get-Content -LiteralPath $auditLogPath -Tail 200
+            Get-Content -LiteralPath $auditLogPath -Tail 120
             Write-Host "--- diagnostic header lines ---"
             Get-Content -LiteralPath $auditLogPath -Tail 400 |
-                Select-String -Pattern '^(POST /|Content-Type:|Content-Length:|Transfer-Encoding:|X-CRS-Test:)' |
+                Select-String -Pattern '^(GET /|POST /|Content-Type:|Content-Length:|Transfer-Encoding:|X-Test:|X-CRS-Test:)' |
                 ForEach-Object { Write-Host $_.Line }
+
+            $all = @(Get-Content -LiteralPath $auditLogPath)
+            $markerLine = -1
+            for ($i = $all.Count - 1; $i -ge 0; $i--) {
+                if ($all[$i] -match 'diag-dup-x-test') { $markerLine = $i; break }
+            }
+            if ($markerLine -ge 0) {
+                $startIdx = $markerLine
+                while ($startIdx -ge 0 -and $all[$startIdx] -notmatch '^--[0-9a-f]+-A--$') { $startIdx-- }
+                $endIdx = $markerLine
+                while ($endIdx -lt $all.Count -and $all[$endIdx] -notmatch '^--[0-9a-f]+-Z--$') { $endIdx++ }
+                if ($startIdx -lt 0) { $startIdx = 0 }
+                if ($endIdx -ge $all.Count) { $endIdx = $all.Count - 1 }
+                Write-Host "--- duplicate X-Test transaction as ModSecurity recorded it ---"
+                $all[$startIdx..$endIdx] | Select-Object -First 120 | ForEach-Object { Write-Host $_ }
+            } else {
+                Write-Host "No marked duplicate X-Test transaction found in the audit log"
+            }
         }
+
+    - name: Test duplicate request headers
+      shell: pwsh
+      run: |
+        $testDir = "${{ github.workspace }}\iis\tests\duplicate-headers"
+        $goBinPath = ""
+        if ($env:GOBIN) {
+            $goBinPath = $env:GOBIN
+        } elseif ($env:GOPATH) {
+            $goBinPath = Join-Path $env:GOPATH "bin"
+        } else {
+            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+        }
+
+        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900010" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only --debug
+        $ftwExit = $LASTEXITCODE
+        Write-Host "go-ftw exit code: $ftwExit"
+
+        # Evidence only: print the request line and both X-Test lines of the
+        # last logged GET / transaction (the denied duplicate-header request).
+        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
+        if (Test-Path -LiteralPath $auditLogPath) {
+            $lines = @(Get-Content -LiteralPath $auditLogPath)
+            $requestLine = -1
+            for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+                if ($lines[$i] -match '^GET / HTTP/1\.1$') { $requestLine = $i; break }
+            }
+            if ($requestLine -ge 0) {
+                Write-Host "--- audit log: duplicate X-Test transaction ---"
+                Write-Host $lines[$requestLine]
+                for ($j = $requestLine + 1; $j -lt $lines.Count -and $lines[$j] -ne ''; $j++) {
+                    if ($lines[$j] -match '^X-Test: ') { Write-Host $lines[$j] }
+                }
+            } else {
+                Write-Host "No 'GET / HTTP/1.1' request line found in the audit log"
+            }
+        }
+        exit $ftwExit
 
     - name: Test ModSecurity Rules
       shell: pwsh
