@@ -261,6 +261,7 @@ jobs:
           Set-Acl -LiteralPath $auditLogDir -AclObject $acl
 
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\audit-logging.conf")
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\duplicate-headers.conf")
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\raw-method.conf")
 
         }
@@ -453,6 +454,106 @@ jobs:
             $patchLines | Select-Object -First 3 | ForEach-Object { Write-Host $_.Line }
         }
         exit $ftwExit
+
+    - name: Test duplicate request headers
+      shell: pwsh
+      run: |
+        $testDir = "${{ github.workspace }}\iis\tests\duplicate-headers"
+        $goBinPath = ""
+        if ($env:GOBIN) {
+            $goBinPath = $env:GOBIN
+        } elseif ($env:GOPATH) {
+            $goBinPath = Join-Path $env:GOPATH "bin"
+        } else {
+            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+        }
+
+        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900010" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
+        $ftwExit = $LASTEXITCODE
+        Write-Host "go-ftw exit code: $ftwExit"
+
+        # Evidence only: print the request line and both X-Test lines of the
+        # last logged GET / transaction (the denied duplicate-header request).
+        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
+        if (Test-Path -LiteralPath $auditLogPath) {
+            $lines = @(Get-Content -LiteralPath $auditLogPath)
+            $requestLine = -1
+            for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+                if ($lines[$i] -match '^GET / HTTP/1\.1$') { $requestLine = $i; break }
+            }
+            if ($requestLine -ge 0) {
+                Write-Host "--- audit log: duplicate X-Test transaction ---"
+                Write-Host $lines[$requestLine]
+                for ($j = $requestLine + 1; $j -lt $lines.Count -and $lines[$j] -ne ''; $j++) {
+                    if ($lines[$j] -match '^X-Test: ') { Write-Host $lines[$j] }
+                }
+            } else {
+                Write-Host "No 'GET / HTTP/1.1' request line found in the audit log"
+            }
+        }
+        exit $ftwExit
+
+    # Diagnostic only and never allowed to fail the job: determines whether
+    # HTTP.SYS rejects, merges, or forwards duplicate known headers
+    # (Content-Type, Content-Length, Transfer-Encoding) to the connector.
+    - name: Diagnose duplicate known headers
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        $ErrorActionPreference = "Continue"
+
+        function Send-RawRequest {
+            param([string]$Name, [string]$Request)
+            $client = New-Object System.Net.Sockets.TcpClient
+            try {
+                $client.Connect("127.0.0.1", 80)
+                $client.ReceiveTimeout = 10000
+                $stream = $client.GetStream()
+                $bytes = [Text.Encoding]::ASCII.GetBytes($Request)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+
+                $buffer = New-Object byte[] 8192
+                $sb = New-Object System.Text.StringBuilder
+                while ($true) {
+                    try {
+                        $read = $stream.Read($buffer, 0, $buffer.Length)
+                        if ($read -le 0) { break }
+                        [void]$sb.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $read))
+                        if ($sb.ToString() -match "`r`n`r`n") { break }
+                    } catch {
+                        break
+                    }
+                }
+                $statusLine = ($sb.ToString() -split "`r`n")[0]
+                Write-Host "[$Name] status line: $statusLine"
+            }
+            catch {
+                Write-Host "[$Name] error: $($_.Exception.Message)"
+            }
+            finally {
+                $client.Close()
+            }
+        }
+
+        # X-CRS-Test makes audit-logging.conf's rule 999999 force the
+        # transaction into the audit log even when its status is not relevant.
+        $duplicateContentType = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nX-CRS-Test: diag-dup-content-type`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Type: application/json`r`nContent-Length: 3`r`nConnection: close`r`n`r`na=1"
+        Send-RawRequest -Name "duplicate Content-Type" -Request $duplicateContentType
+
+        $contentLengthAndTe = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nX-CRS-Test: diag-cl-te`r`nContent-Length: 3`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n3`r`na=1`r`n0`r`n`r`n"
+        Send-RawRequest -Name "Content-Length + Transfer-Encoding" -Request $contentLengthAndTe
+
+        Start-Sleep -Seconds 2
+        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
+        if (Test-Path -LiteralPath $auditLogPath) {
+            Write-Host "--- audit log tail (headers as ModSecurity received them) ---"
+            Get-Content -LiteralPath $auditLogPath -Tail 200
+            Write-Host "--- diagnostic header lines ---"
+            Get-Content -LiteralPath $auditLogPath -Tail 400 |
+                Select-String -Pattern '^(POST /|Content-Type:|Content-Length:|Transfer-Encoding:|X-CRS-Test:)' |
+                ForEach-Object { Write-Host $_.Line }
+        }
 
     - name: Test ModSecurity Rules
       shell: pwsh

@@ -1,0 +1,31 @@
+---
+meta:
+  author: "A13501350"
+  name: "duplicate-headers.yaml"
+  description: "IIS must keep every instance of a duplicated request header so that rules can count and match each value"
+rule_id: 900010
+tests:
+  - test_id: 1
+    desc: "two X-Test headers reach ModSecurity as two REQUEST_HEADERS:X-Test values and are blocked by rule 900010"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          encoded_request: "R0VUIC8gSFRUUC8xLjENCkhvc3Q6IGxvY2FsaG9zdA0KVXNlci1BZ2VudDogT1dBU1AgQ1JTIHRlc3QgYWdlbnQNCkFjY2VwdDogKi8qDQpYLVRlc3Q6IG9uZQ0KWC1UZXN0OiB0d28NCkNvbm5lY3Rpb246IGNsb3NlDQoNCg=="
+        output:
+          status: 403
+          log:
+            expect_ids: [900010]
+  - test_id: 2
+    desc: "a single X-Test header does not satisfy the rule and is not blocked"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          encoded_request: "R0VUIC8gSFRUUC8xLjENCkhvc3Q6IGxvY2FsaG9zdA0KVXNlci1BZ2VudDogT1dBU1AgQ1JTIHRlc3QgYWdlbnQNCkFjY2VwdDogKi8qDQpYLVRlc3Q6IG9uZQ0KQ29ubmVjdGlvbjogY2xvc2UNCg0K"
+        output:
+          status: 200
+          log:
+            no_expect_ids: [900010]
