@@ -442,9 +442,12 @@ jobs:
     - name: Install go-ftw and albedo
       shell: pwsh
       run: |
-        # Pinned to the current upstream releases. go-ftw v2 uses the
-        # post-v2 module path, hence the /v2 suffix.
-        go install github.com/coreruleset/go-ftw/v2@v2.7.0
+        # Pinned to the last v1 go-ftw release, which is what the existing
+        # harness (DetectionOnly marker traffic + the IIS/HTTP.SYS ignore
+        # map in ftw.yaml) was validated against. go-ftw v2 changes the
+        # runner semantics and rejects these tests outright, so moving to
+        # v2 is a separate change.
+        go install github.com/coreruleset/go-ftw@v1.3.0
         if ($LASTEXITCODE -ne 0) { Write-Error "go install go-ftw failed"; exit 1 }
         go install github.com/coreruleset/albedo@v0.3.0
         if ($LASTEXITCODE -ne 0) { Write-Error "go install albedo failed"; exit 1 }
