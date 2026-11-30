@@ -1,6 +1,9 @@
 29 Sep 2026 - 2.9.15
 --------------------
 
+ * fix(iis): fail closed with HTTP 500 when the ModSecurity configuration fails to load;
+   recycle the application pool after fixing the configuration to recover
+   [PR #3617 - @A13501350]
  * fix: t:htmlEntityDecode does not decode all ASCII named HTML entities
    [PR from private repo - @marcstern, @fzipi, @airween; fixed GHSA-cxqf-vgrr-xxrv]
  * fix: use secure value for host verification in case of remote rules download

@@ -330,30 +330,62 @@ jobs:
           Set-Content -Path $modsecConf -Value $badConf -Encoding utf8
           Restart-Service W3SVC -Force
 
-          # First request: should return 500 (fail closed)
+          function Get-ModSecErrorCount {
+            try {
+              return @(Get-EventLog -LogName Application -Source ModSecurity -EntryType Error -ErrorAction Stop).Count
+            } catch {
+              return 0
+            }
+          }
+
+          # First request: must fail closed with 500 and emit an event-log error.
           Start-Sleep -Seconds 3
           try {
             $response = Invoke-WebRequest "http://localhost/" -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
-            if ($response.StatusCode -eq 500) {
-              Write-Host "PASS: fail-closed on bad config returned 500"
-            } else {
-              Write-Host "FAIL: fail-closed expected 500, got $($response.StatusCode)"
-              exit 1
-            }
           } catch {
-            Write-Host "ERROR: fail-closed test request failed: $($_.Exception.Message)"
+            Write-Host "ERROR: fail-closed test request 1 failed: $($_.Exception.Message)"
             exit 1
           }
+          if ($response.StatusCode -ne 500) {
+            Write-Host "FAIL: fail-closed expected 500 on request 1, got $($response.StatusCode)"
+            exit 1
+          }
+          Write-Host "PASS: request 1 returned 500 (fail closed)"
 
-          # Verify event log contains the failure marker
-          $events = Get-EventLog -LogName Application -Source ModSecurity -Newest 20 |
-            Where-Object { $_.EntryType -eq 'Error' }
-          if ($events -and $events.Count -gt 0) {
-            Write-Host "PASS: event log contains ModSecurity error entries"
-          } else {
-            Write-Host "FAIL: no ModSecurity error entries in event log"
+          Start-Sleep -Seconds 5
+          $errorsAfterFirst = Get-ModSecErrorCount
+          Write-Host "ModSecurity error events after request 1: $errorsAfterFirst"
+          if ($errorsAfterFirst -lt 1) {
+            Write-Host "FAIL: no ModSecurity error entries in the event log after request 1"
             exit 1
           }
+          Write-Host "PASS: config failure was logged to the event log"
+
+          # Second request: must also return 500 (sticky failure). If the failure
+          # path leaked the critical section, this request would block until the
+          # 30s timeout instead of answering.
+          try {
+            $response = Invoke-WebRequest "http://localhost/" -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+          } catch {
+            Write-Host "ERROR: fail-closed test request 2 failed (possible lock leak/deadlock): $($_.Exception.Message)"
+            exit 1
+          }
+          if ($response.StatusCode -ne 500) {
+            Write-Host "FAIL: fail-closed expected 500 on request 2, got $($response.StatusCode)"
+            exit 1
+          }
+          Write-Host "PASS: request 2 returned 500 (sticky failure, no lock leak)"
+
+          # The failure is sticky and must be logged only once per process, so a
+          # second request must not add new ModSecurity error events.
+          Start-Sleep -Seconds 5
+          $errorsAfterSecond = Get-ModSecErrorCount
+          Write-Host "ModSecurity error events after request 2: $errorsAfterSecond"
+          if ($errorsAfterSecond -gt $errorsAfterFirst) {
+            Write-Host "FAIL: event log grew after the second request ($errorsAfterFirst -> $errorsAfterSecond); failure is not logged once"
+            exit 1
+          }
+          Write-Host "PASS: no new event-log entries on the second request"
         }
         finally {
           # Always restore the original config
