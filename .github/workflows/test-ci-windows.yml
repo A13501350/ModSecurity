@@ -458,10 +458,11 @@ jobs:
             $goBinPath = Join-Path $env:USERPROFILE "go\bin"
         }
 
-        # Install URL Rewrite 2.0 and Application Request Routing (ARR).
-        # Pinned to the current Chocolatey package release (both packages
-        # share the 3.0.20210521 package version).
-        choco install urlrewrite iis-arr --version 3.0.20210521 -y --no-progress
+        # Install URL Rewrite 2.0 and Application Request Routing (ARR),
+        # pinned to the current Chocolatey package releases (urlrewrite and
+        # iis-arr use different version schemes, so pin them separately).
+        choco install urlrewrite --version 2.1.20190828 -y --no-progress
+        choco install iis-arr --version 3.0.20210521 -y --no-progress
 
         & "$env:SystemRoot\system32\inetsrv\appcmd.exe" set config /section:system.webServer/proxy /enabled:true
         if ($LASTEXITCODE -ne 0) { Write-Error "Failed to enable ARR proxy"; exit 1 }
