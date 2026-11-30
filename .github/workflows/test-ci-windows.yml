@@ -241,7 +241,9 @@ jobs:
 
           $modSecurityConfigFile = "$modSecurityConfigDir\modsecurity_iis.conf"
 
-          Add-Content -Path "$crsDir\crs-setup.conf" -Value (Get-Content -Path "$testConfigDir\crs-900005.conf")
+          # crs-900005.conf is appended later, right before go-ftw runs, so
+          # that the blocking smoke tests below still run with
+          # SecRuleEngine On.
 
           $crsRules = @(
             "Include coreruleset/crs-setup.conf",
@@ -312,9 +314,9 @@ jobs:
             exit 1
         }
 
-        # These requests carry no X-CRS-Test marker, so they run with
-        # SecRuleEngine On and must be blocked: this proves the module still
-        # enforces policy (DetectionOnly only applies to go-ftw traffic).
+        # These run before the CRS suite switches the engine to
+        # DetectionOnly, so SecRuleEngine On is active and the module must
+        # actually block: this proves blocking still works on IIS.
         $testCases = @(
             @{Url = "http://localhost/"; Description = "Normal request"; ExpectedCode = 200},
             @{Url = "http://localhost/?id=1' OR '1'='1"; Description = "SQL injection attempt"; ExpectedCode = 403},
@@ -503,6 +505,20 @@ jobs:
         } catch {
             Write-Host "Reverse proxy probe error: $($_.Exception.Message)"
         }
+
+    # The CRS regression suite is designed to run in DetectionOnly, but the
+    # blocking smoke tests and the audit-log probes above must run with the
+    # engine enabled. Add the suite's 900005 setup only now, for go-ftw.
+    - name: Enable CRS regression-suite mode for go-ftw
+      shell: pwsh
+      run: |
+        $crsSetup = "C:\Program Files\ModSecurity IIS\coreruleset\crs-setup.conf"
+        if (-not (Test-Path -LiteralPath $crsSetup)) {
+            Write-Error "CRS setup file not found: $crsSetup"
+            exit 1
+        }
+        Add-Content -Path $crsSetup -Value (Get-Content -Path "${{ github.workspace }}\iis\tests\crs-900005.conf")
+        Restart-Service W3SVC -Force
 
     - name: Test ModSecurity Rules
       shell: pwsh
