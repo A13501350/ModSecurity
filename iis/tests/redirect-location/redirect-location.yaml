@@ -1,0 +1,43 @@
+---
+meta:
+  author: "A13501350"
+  name: "redirect-location.yaml"
+  description: "IIS must forward the Location header of a redirect intervention"
+rule_id: 900020
+tests:
+  - test_id: 1
+    desc: "phase-2 redirect intervention returns 302 with a Location header"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          method: "GET"
+          uri: "/?redirect=1"
+          version: "HTTP/1.1"
+          headers:
+            Host: "localhost"
+            User-Agent: "OWASP CRS test agent"
+            Accept: "*/*"
+        output:
+          status: 302
+          log:
+            expect_ids: [900020]
+  - test_id: 2
+    desc: "a request that does not match the rule is passed through"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          method: "GET"
+          uri: "/?redirect=0"
+          version: "HTTP/1.1"
+          headers:
+            Host: "localhost"
+            User-Agent: "OWASP CRS test agent"
+            Accept: "*/*"
+        output:
+          status: 200
+          log:
+            no_expect_ids: [900020]

@@ -261,6 +261,7 @@ jobs:
           Set-Acl -LiteralPath $auditLogDir -AclObject $acl
 
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\audit-logging.conf")
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\redirect-location.conf")
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\raw-method.conf")
 
         }
@@ -452,6 +453,58 @@ jobs:
             }
             $patchLines | Select-Object -First 3 | ForEach-Object { Write-Host $_.Line }
         }
+        exit $ftwExit
+
+    - name: Test redirect Location
+      shell: pwsh
+      run: |
+        $testDir = "${{ github.workspace }}\iis\tests\redirect-location"
+        $goBinPath = ""
+        if ($env:GOBIN) {
+            $goBinPath = $env:GOBIN
+        } elseif ($env:GOPATH) {
+            $goBinPath = Join-Path $env:GOPATH "bin"
+        } else {
+            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+        }
+
+        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900020" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
+        $ftwExit = $LASTEXITCODE
+        Write-Host "go-ftw exit code: $ftwExit"
+
+        # Independent proof that the connector forwards the redirect target:
+        # go-ftw does not follow redirects, and neither does this client.
+        Add-Type -AssemblyName System.Net.Http
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $false
+        $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
+        try {
+            $response = $client.GetAsync("http://localhost/?redirect=1").GetAwaiter().GetResult()
+            $statusCode = [int]$response.StatusCode
+            $locationHeader = $response.Headers.Location
+            if ($null -eq $locationHeader) {
+                $locationValue = "<none>"
+            } else {
+                $locationValue = $locationHeader.OriginalString
+            }
+            Write-Host "HttpClient status: $statusCode"
+            Write-Host "HttpClient Location: $locationValue"
+        } catch {
+            Write-Host "::error::Redirect request failed: $($_.Exception.Message)"
+            exit 1
+        } finally {
+            $client.Dispose()
+        }
+
+        if ($statusCode -ne 302) {
+            Write-Host "::error::Expected status 302 but got $statusCode"
+            exit 1
+        }
+        if ($locationValue -ne "/redirected") {
+            Write-Host "::error::Expected Location '/redirected' but got '$locationValue'"
+            exit 1
+        }
+
         exit $ftwExit
 
     - name: Test ModSecurity Rules

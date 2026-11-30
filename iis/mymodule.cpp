@@ -23,6 +23,7 @@
 #include <Windows.h>
 #include <sal.h>
 #include <strsafe.h>
+#include <limits.h>
 #include <string.h>
 #include "httpserv.h"
 
@@ -670,8 +671,49 @@ Finished:
 	//
 	if(status != 0 && status != -1)
 	{
+		// A response-phase `redirect` action sets the status and stores the
+		// target in the APR header table. Clear() only resets the IIS response
+		// object, so the Location value is still readable afterwards.
+		const char *location = apr_table_get(rsc->m_pRequestRec->headers_out, "Location");
+		size_t locationLen = 0;
+		bool internalError = false;
+
+		if(location != nullptr)
+		{
+			locationLen = strlen(location);
+
+			// Reject macro-expanded targets that cannot be forwarded safely:
+			// CR/LF would allow header injection, and SetHeader() takes a
+			// USHORT length, so an empty or oversized value must not be
+			// silently truncated.
+			if(strpbrk(location, "\r\n") != nullptr ||
+			   locationLen == 0 ||
+			   locationLen >= (size_t)USHRT_MAX)
+			{
+				WriteEventViewerLog(
+					"ModSecurity: redirect Location header is invalid (CR/LF or bad length); returning 500.",
+					EVENTLOG_ERROR_TYPE);
+				internalError = true;
+			}
+		}
+
 		pHttpContext->GetResponse()->Clear();
-		pHttpContext->GetResponse()->SetStatus(status, "ModSecurity Action");
+
+		if(internalError)
+		{
+			pHttpContext->GetResponse()->SetStatus(500, "ModSecurity Internal Error");
+		}
+		else
+		{
+			pHttpContext->GetResponse()->SetStatus(status, "ModSecurity Action");
+
+			if(location != nullptr)
+			{
+				pHttpContext->GetResponse()->SetHeader(
+					HttpHeaderLocation, location, (USHORT)locationLen, TRUE);
+			}
+		}
+
 		pHttpContext->SetRequestHandled();
 
 		rsc->FinishRequest();
