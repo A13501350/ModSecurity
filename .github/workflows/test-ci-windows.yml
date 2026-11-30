@@ -442,8 +442,12 @@ jobs:
     - name: Install go-ftw and albedo
       shell: pwsh
       run: |
-        go install github.com/coreruleset/go-ftw@v2.7.0
+        # Pinned to the current upstream releases. go-ftw v2 uses the
+        # post-v2 module path, hence the /v2 suffix.
+        go install github.com/coreruleset/go-ftw/v2@v2.7.0
+        if ($LASTEXITCODE -ne 0) { Write-Error "go install go-ftw failed"; exit 1 }
         go install github.com/coreruleset/albedo@v0.3.0
+        if ($LASTEXITCODE -ne 0) { Write-Error "go install albedo failed"; exit 1 }
 
     - name: Configure IIS reverse proxy to albedo backend
       shell: pwsh
