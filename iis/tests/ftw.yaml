@@ -22,4 +22,7 @@ testoverride:
     "^920620-1$": "HTTP.SYS rejects duplicate Content-Type with 400"
     "^941101-2$": "URI contains double quotes; HTTP.SYS rejects it before the module runs"
 
+# Only the 913/920/930/941 families are exercised: the remaining CRS
+# families behave too differently on IIS/HTTP.SYS (which rejects or
+# rewrites traffic before the module ever runs) to be a useful signal.
 include: "^(913|920|930|941)"

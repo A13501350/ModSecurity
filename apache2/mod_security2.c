@@ -1277,14 +1277,16 @@ static int hook_log_transaction(request_rec *r) {
     }
 
 #if defined(VERSION_IIS)
-    /* The IIS connector never copies the response status into the
-     * request_rec; r->status is only set in OnSendResponse. A request
-     * that was superseded by an internal redirect (e.g. the IIS default
-     * document rewrite of "/" to "/iisstart.htm") never reaches
-     * OnSendResponse, so its r->status stays 0 and the audit log F part
-     * would record a bogus "500 Internal Server Error"
-     * (ap_get_status_line(0)). Skip audit logging for such transactions
-     * unless they were actually intercepted.
+    /* The IIS connector copies the response status into r->status in
+     * OnSendResponse, before any body-access early exit, so every
+     * response that actually reaches OnSendResponse now carries a real
+     * status. Only a transaction that was superseded by an internal
+     * redirect (e.g. the IIS default document rewrite of "/" to
+     * "/iisstart.htm") never reaches OnSendResponse, and for it
+     * r->status stays 0; the audit log F part would then record a bogus
+     * "500 Internal Server Error" (ap_get_status_line(0)). Skip audit
+     * logging for such transactions unless they were actually
+     * intercepted. This skip can only match those transactions now.
      */
     if (r->status == 0 && msr->was_intercepted == 0) {
         return DECLINED;

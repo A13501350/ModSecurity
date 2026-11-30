@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: iis-ftw-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:
@@ -158,9 +162,12 @@ jobs:
   test:
     needs: package
     runs-on: windows-latest
+    # Only the Release installer is exercised: the code under test is
+    # identical for Release/RelWithDebInfo, so the extra matrix combination
+    # only delays feedback.
     strategy:
       matrix:
-        config: [Release, RelWithDebInfo]
+        config: [Release]
     steps:
     - name: Checkout code
       uses: actions/checkout@v5
@@ -265,6 +272,26 @@ jobs:
             exit 1
         }
 
+    # Failed request tracing is used only as extra evidence; never fail the job
+    # if the feature cannot be turned on.
+    - name: Enable failed request tracing (best effort)
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        try {
+            $appcmd = "$env:SystemRoot\system32\inetsrv\appcmd.exe"
+            $feature = Get-WindowsOptionalFeature -Online -FeatureName IIS-HttpTracing -ErrorAction Stop
+            if ($feature.State -ne "Enabled") {
+                Enable-WindowsOptionalFeature -Online -FeatureName IIS-HttpTracing -NoRestart -ErrorAction Stop | Out-Null
+            }
+            & $appcmd set config "Default Web Site" -section:system.webServer/tracing/traceFailedRequests "/+[path='*',statusCodeRange='400-599']" | Out-Null
+            & $appcmd set config "Default Web Site" -section:system.webServer/tracing/traceFailedRequestsLogging "-enabled:true" "-directory:C:\inetpub\logs\FailedReqLogFiles" | Out-Null
+            Write-Host "Failed request tracing enabled"
+        }
+        catch {
+            Write-Warning "Failed request tracing not enabled: $($_.Exception.Message)"
+        }
+
     - name: Test IIS Module
       shell: pwsh
       run: |
@@ -285,12 +312,16 @@ jobs:
             exit 1
         }
 
+        # These requests carry no X-CRS-Test marker, so they run with
+        # SecRuleEngine On and must be blocked: this proves the module still
+        # enforces policy (DetectionOnly only applies to go-ftw traffic).
         $testCases = @(
             @{Url = "http://localhost/"; Description = "Normal request"; ExpectedCode = 200},
-            @{Url = "http://localhost/?id=1' OR '1'='1"; Description = "SQL injection attempt (logged, not blocked in DetectionOnly)"; ExpectedCode = 200},
-            @{Url = "http://localhost/?q=<script>alert('test')</script>"; Description = "XSS attempt (logged, not blocked in DetectionOnly)"; ExpectedCode = 200}
+            @{Url = "http://localhost/?id=1' OR '1'='1"; Description = "SQL injection attempt"; ExpectedCode = 403},
+            @{Url = "http://localhost/?q=<script>alert('test')</script>"; Description = "XSS attempt"; ExpectedCode = 403}
         )
-        
+
+        $smokeFailed = $false
         foreach ($test in $testCases) {
             try {
                 $response = Invoke-WebRequest $test.Url -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
@@ -300,11 +331,17 @@ jobs:
                 }
                 else {
                     Write-Host "FAIL: $($test.Description) - expected $($test.ExpectedCode) but got $($response.StatusCode)"
+                    $smokeFailed = $true
                 }
             }
             catch {
                 Write-Host "ERROR: $($test.Description) - request failed: $($_.Exception.Message)"
+                $smokeFailed = $true
             }
+        }
+
+        if ($smokeFailed) {
+            exit 1
         }
         
 
@@ -322,7 +359,7 @@ jobs:
 
         Get-EventLog -LogName Application -Source ModSecurity | Format-List
 
-    - name: Diagnose audit log
+    - name: Assert audit log F part status
       shell: pwsh
       run: |
         $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
@@ -330,13 +367,25 @@ jobs:
         if (Test-Path -LiteralPath $auditLogPath) {
             Write-Host "Audit log size before: $((Get-Item -LiteralPath $auditLogPath).Length) bytes"
         }
+
+        # 200 probe: go-ftw marker header, engine stays DetectionOnly.
         $marker = "hello-marker-$(Get-Random)"
         try {
             $resp = Invoke-WebRequest "http://localhost/?probe=1" -Headers @{ "X-CRS-Test" = $marker } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
-            Write-Host "Probe request status: $($resp.StatusCode)"
+            Write-Host "200 probe request status: $($resp.StatusCode)"
         } catch {
-            Write-Host "Probe request error: $($_.Exception.Message)"
+            Write-Host "200 probe request error: $($_.Exception.Message)"
         }
+
+        # 403 probe: no go-ftw marker, so the engine blocks on ?block=1.
+        $marker2 = "status-probe-$(Get-Random)"
+        try {
+            $resp = Invoke-WebRequest "http://localhost/?block=1" -Headers @{ "X-Status-Probe" = $marker2 } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+            Write-Host "403 probe request status: $($resp.StatusCode)"
+        } catch {
+            Write-Host "403 probe request error: $($_.Exception.Message)"
+        }
+
         Start-Sleep -Seconds 2
         if (-not (Test-Path -LiteralPath $auditLogPath)) {
             Write-Error "Audit log not found: $auditLogPath"
@@ -345,6 +394,7 @@ jobs:
         Write-Host "Audit log size after: $((Get-Item -LiteralPath $auditLogPath).Length) bytes"
         Write-Host "--- TAIL OF AUDIT LOG ---"
         Get-Content -LiteralPath $auditLogPath -Tail 60
+
         $markerLine = Select-String -Path $auditLogPath -Pattern "X-CRS-Test: $marker" | Select-Object -First 1
         if (-not $markerLine) {
             Write-Error "Marker '$marker' not found in audit log"
@@ -354,14 +404,33 @@ jobs:
             Select-Object -Skip $markerLine.LineNumber |
             Select-String -Pattern "^HTTP/1\.1 \d{3}" | Select-Object -First 1
         if (-not $fPart) {
-            Write-Error "No F-part status line found after marker"
+            Write-Error "No F-part status line found after 200 marker"
             exit 1
         }
-        Write-Host "OK: probe F part = $($fPart.Line)"
+        Write-Host "OK: 200 probe F part = $($fPart.Line)"
         if ($fPart.Line -notmatch "^HTTP/1\.1 200") {
-            Write-Error "Probe F part is not 200 (bogus status): $($fPart.Line)"
+            Write-Error "200 probe F part is not 200 (bogus status): $($fPart.Line)"
             exit 1
         }
+
+        $marker2Line = Select-String -Path $auditLogPath -Pattern "X-Status-Probe: $marker2" | Select-Object -First 1
+        if (-not $marker2Line) {
+            Write-Error "Probe marker '$marker2' not found in audit log"
+            exit 1
+        }
+        $fPart403 = Get-Content -LiteralPath $auditLogPath |
+            Select-Object -Skip $marker2Line.LineNumber |
+            Select-String -Pattern "^HTTP/1\.1 \d{3}" | Select-Object -First 1
+        if (-not $fPart403) {
+            Write-Error "No F-part status line found after 403 marker"
+            exit 1
+        }
+        Write-Host "OK: 403 probe F part = $($fPart403.Line)"
+        if ($fPart403.Line -notmatch "^HTTP/1\.1 403") {
+            Write-Error "403 probe F part is not 403 (real status not recorded): $($fPart403.Line)"
+            exit 1
+        }
+
         $bogus = Get-Content -LiteralPath $auditLogPath |
             Select-String -Pattern "HTTP/1\.1 500 Internal Server Error"
         if ($bogus) {
@@ -373,8 +442,8 @@ jobs:
     - name: Install go-ftw and albedo
       shell: pwsh
       run: |
-        go install github.com/coreruleset/go-ftw@latest
-        go install github.com/coreruleset/albedo@latest
+        go install github.com/coreruleset/go-ftw@v2.7.0
+        go install github.com/coreruleset/albedo@v0.3.0
 
     - name: Configure IIS reverse proxy to albedo backend
       shell: pwsh
@@ -389,8 +458,10 @@ jobs:
             $goBinPath = Join-Path $env:USERPROFILE "go\bin"
         }
 
-        # Install URL Rewrite 2.0 and Application Request Routing (ARR)
-        choco install urlrewrite iis-arr -y --no-progress
+        # Install URL Rewrite 2.0 and Application Request Routing (ARR).
+        # Pinned to the current Chocolatey package release (both packages
+        # share the 3.0.20210521 package version).
+        choco install urlrewrite iis-arr --version 3.0.20210521 -y --no-progress
 
         & "$env:SystemRoot\system32\inetsrv\appcmd.exe" set config /section:system.webServer/proxy /enabled:true
         if ($LASTEXITCODE -ne 0) { Write-Error "Failed to enable ARR proxy"; exit 1 }
@@ -442,4 +513,44 @@ jobs:
         $exitCode = $LASTEXITCODE
         Write-Host "go-ftw exit code: $exitCode"
         exit $exitCode
+
+    - name: Collect IIS and ModSecurity evidence
+      if: always()
+      shell: pwsh
+      run: |
+        $evidenceDir = "${{ github.workspace }}\evidence"
+        New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
+
+        foreach ($path in @(
+            "C:\inetpub\logs\modsec_audit.log",
+            "C:\inetpub\logs\LogFiles",
+            "C:\inetpub\logs\FailedReqLogFiles"
+        )) {
+            if (Test-Path -LiteralPath $path) {
+                Copy-Item -LiteralPath $path -Destination $evidenceDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            else {
+                Write-Host "Not present, skipping: $path"
+            }
+        }
+
+        try {
+            Get-EventLog -LogName Application -Source ModSecurity -ErrorAction Stop |
+                Format-List | Out-File -FilePath "$evidenceDir\modsecurity-events.txt" -Encoding utf8
+        }
+        catch {
+            "No ModSecurity event log entries: $($_.Exception.Message)" |
+                Out-File -FilePath "$evidenceDir\modsecurity-events.txt" -Encoding utf8
+        }
+
+        Get-ChildItem -Recurse -LiteralPath $evidenceDir | Select-Object FullName, Length
+
+    - name: Upload IIS and ModSecurity evidence
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: iis-ftw-evidence-release
+        path: ${{ github.workspace }}/evidence
+        if-no-files-found: warn
 

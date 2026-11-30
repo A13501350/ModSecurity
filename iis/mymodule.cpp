@@ -429,9 +429,7 @@ CMyHttpModule::OnSendResponse(
 
 	EnterCriticalSection(&m_csLock);
 
-	// here we must check if response body processing is enabled
-	//
-	if(rsc == NULL || rsc->m_pRequestRec == NULL || rsc->m_pResponseBuffer != NULL || !modsecIsResponseBodyAccessEnabled(rsc->m_pRequestRec))
+	if(rsc == NULL || rsc->m_pRequestRec == NULL)
 	{
 		goto Exit;
 	}
@@ -448,12 +446,23 @@ CMyHttpModule::OnSendResponse(
 	request_rec *r = rsc->m_pRequestRec;
 
 	pHttpResponse = pHttpContext->GetResponse();
+	if(pHttpResponse == NULL)
+	{
+		goto Exit;
+	}
+
 	pRawHttpResponse = pHttpResponse->GetRawHttpResponse();
+	if(pRawHttpResponse == NULL)
+	{
+		goto Exit;
+	}
 
 	// here we must transfer response status
 	// otherwise r->status stays 0 and the audit log records a
 	// bogus "500 Internal Server Error" (ap_get_status_line(0))
-	// for every transaction
+	// for every transaction. This has to happen before any of the
+	// response-body early exits below, so that the status is recorded
+	// even when SecResponseBodyAccess is off.
 	//
 	if(pRawHttpResponse->StatusCode > 0)
 	{
@@ -464,6 +473,13 @@ CMyHttpModule::OnSendResponse(
 			r->status_line = apr_psprintf(r->pool, "%d %s", r->status,
 				ZeroTerminate(pRawHttpResponse->pReason, pRawHttpResponse->ReasonLength, r->pool));
 		}
+	}
+
+	// here we must check if response body processing is enabled
+	//
+	if(rsc->m_pResponseBuffer != NULL || !modsecIsResponseBodyAccessEnabled(rsc->m_pRequestRec))
+	{
+		goto Exit;
 	}
 
 	// here we must add handling of chunked response
