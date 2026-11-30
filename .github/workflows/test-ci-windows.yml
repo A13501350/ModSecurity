@@ -402,9 +402,13 @@ jobs:
             Write-Error "albedo.exe not found at $albedoExe"
             exit 1
         }
-        Start-Process -FilePath $albedoExe -ArgumentList "-p", "8080" -WindowStyle Hidden `
-            -RedirectStandardOutput "${{ github.workspace }}\albedo.log" `
-            -RedirectStandardError "${{ github.workspace }}\albedo-error.log"
+        # Start albedo through a detached cmd.exe: -RedirectStandardOutput would
+        # parent the process to this step and the runner kills it as soon as the
+        # step ends, which breaks every later step that needs the backend.
+        $albedoLog = "${{ github.workspace }}\albedo.log"
+        $albedoErr = "${{ github.workspace }}\albedo-error.log"
+        $albedoCmd = "/c `"`"$albedoExe`" -p 8080 > `"$albedoLog`" 2> `"$albedoErr`"`""
+        Start-Process -FilePath "$env:ComSpec" -ArgumentList $albedoCmd -WindowStyle Hidden
 
         $ready = $false
         for ($i = 0; $i -lt 30; $i++) {
@@ -479,6 +483,13 @@ jobs:
         # module must replace Transfer-Encoding with a Content-Length after
         # de-chunking. albedo's /inspect endpoint logs the headers and body size
         # that actually arrived at the backend.
+        try {
+            Invoke-WebRequest "http://localhost:8080/capabilities?quiet=true" -UseBasicParsing -TimeoutSec 5 | Out-Null
+        } catch {
+            Write-Host "::error::albedo backend is not reachable: $($_.Exception.Message)"
+            exit 1
+        }
+
         $body = "te_probe=forwarded"
         $raw = "POST /inspect HTTP/1.1`r`n" +
                "Host: localhost`r`n" +
@@ -574,7 +585,8 @@ jobs:
             "C:\inetpub\logs\modsec_audit.log",
             "C:\inetpub\logs\LogFiles",
             "C:\inetpub\logs\FailedReqLogFiles",
-            "${{ github.workspace }}\albedo.log"
+            "${{ github.workspace }}\albedo.log",
+            "${{ github.workspace }}\albedo-error.log"
         )) {
             if (Test-Path -LiteralPath $path) {
                 Copy-Item -LiteralPath $path -Destination $evidenceDir -Recurse -Force -ErrorAction SilentlyContinue
