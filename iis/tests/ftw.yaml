@@ -26,3 +26,9 @@ testoverride:
     "^920520-7$": "HTTP.SYS rejects malformed Accept-Encoding with 400"
     "^920620-1$": "HTTP.SYS rejects duplicate Content-Type with 400"
     "^941101-2$": "URI contains double quotes; HTTP.SYS rejects it before the module runs"
+    # Measured on windows-latest (run 46453136187): two X-Test request lines
+    # arrive at ModSecurity as a single header "X-Test: one, two" (audit log
+    # part B). HTTP.SYS already coalesces duplicate unknown request headers,
+    # so &REQUEST_HEADERS:X-Test is 1 and the @eq 2 rule cannot fire. The case
+    # stays in the suite; the observed status is 200, not 403.
+    "^900010-1$": "HTTP.SYS coalesces duplicate request headers into one comma-separated value; &REQUEST_HEADERS counts 1"

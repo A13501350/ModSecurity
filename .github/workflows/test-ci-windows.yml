@@ -528,8 +528,9 @@ jobs:
         $ftwExit = $LASTEXITCODE
         Write-Host "go-ftw exit code: $ftwExit"
 
-        # Evidence only: print the request line and both X-Test lines of the
-        # last logged GET / transaction (the denied duplicate-header request).
+        # Evidence only: print the request line and the X-Test line of the last
+        # logged GET / transaction. HTTP.SYS coalesces the duplicates into one
+        # value ("one, two"), which is why 900010-1 is in ftw.yaml's ignore map.
         $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
         if (Test-Path -LiteralPath $auditLogPath) {
             $lines = @(Get-Content -LiteralPath $auditLogPath)
