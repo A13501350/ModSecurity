@@ -261,6 +261,7 @@ jobs:
           Set-Acl -LiteralPath $auditLogDir -AclObject $acl
 
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\audit-logging.conf")
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\raw-method.conf")
 
         }
         catch {
@@ -422,6 +423,36 @@ jobs:
         } catch {
             Write-Host "Reverse proxy probe error: $($_.Exception.Message)"
         }
+
+    - name: Test raw HTTP verbs
+      shell: pwsh
+      run: |
+        $testDir = "${{ github.workspace }}\iis\tests\raw-method"
+        $goBinPath = ""
+        if ($env:GOBIN) {
+            $goBinPath = $env:GOBIN
+        } elseif ($env:GOPATH) {
+            $goBinPath = Join-Path $env:GOPATH "bin"
+        } else {
+            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+        }
+
+        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900001" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
+        $ftwExit = $LASTEXITCODE
+        Write-Host "go-ftw exit code: $ftwExit"
+
+        # Independent proof that the connector reports the raw verb: the audit
+        # log request line must literally start with "PATCH".
+        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
+        if (Test-Path -LiteralPath $auditLogPath) {
+            $patchLines = Select-String -LiteralPath $auditLogPath -Pattern "^PATCH / HTTP"
+            if (-not $patchLines) {
+                Write-Host "::error::No 'PATCH / HTTP/1.1' request line found in the audit log"
+                exit 1
+            }
+            $patchLines | Select-Object -First 3 | ForEach-Object { Write-Host $_.Line }
+        }
+        exit $ftwExit
 
     - name: Test ModSecurity Rules
       shell: pwsh

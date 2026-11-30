@@ -1,0 +1,43 @@
+---
+meta:
+  author: "A13501350"
+  name: "raw-method.yaml"
+  description: "IIS must report unknown HTTP verbs (e.g. PATCH) by their raw name"
+rule_id: 900001
+tests:
+  - test_id: 1
+    desc: "PATCH reaches ModSecurity as REQUEST_METHOD=PATCH and is blocked by rule 900001"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          method: "PATCH"
+          uri: "/"
+          version: "HTTP/1.1"
+          headers:
+            Host: "localhost"
+            User-Agent: "OWASP CRS test agent"
+            Accept: "*/*"
+        output:
+          status: 403
+          log:
+            expect_ids: [900001]
+  - test_id: 2
+    desc: "GET on the same path is not affected"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          method: "GET"
+          uri: "/"
+          version: "HTTP/1.1"
+          headers:
+            Host: "localhost"
+            User-Agent: "OWASP CRS test agent"
+            Accept: "*/*"
+        output:
+          status: 200
+          log:
+            no_expect_ids: [900001]
