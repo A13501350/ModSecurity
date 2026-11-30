@@ -1147,7 +1147,8 @@ apr_status_t WriteBodyCallback(request_rec *r, char *buf, unsigned int length)
 		// not possible
     }
 
-	// Drop stale Transfer-Encoding; Content-Length is set immediately below.
+	// We re-insert the de-chunked body with our own Content-Length, so
+	// Transfer-Encoding no longer applies.
 	pHttpRequest->DeleteHeader(HttpHeaderTransferEncoding);
 
     hr = pHttpRequest->SetHeader(

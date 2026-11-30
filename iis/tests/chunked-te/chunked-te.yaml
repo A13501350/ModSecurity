@@ -1,0 +1,37 @@
+---
+meta:
+  author: "A13501350"
+  name: "chunked-te.yaml"
+  description: "A chunked POST is de-chunked by the connector and still inspected by ModSecurity"
+rule_id: 900031
+tests:
+  - test_id: 1
+    desc: "chunked body is forwarded with Content-Length and inspected in phase 2"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          # base64("POST / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: OWASP CRS test agent\r\n
+          #        Content-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n
+          #        Connection: close\r\n\r\n10\r\nchunked_probe=ok\r\n0\r\n\r\n")
+          encoded_request: "UE9TVCAvIEhUVFAvMS4xDQpIb3N0OiBsb2NhbGhvc3QNClVzZXItQWdlbnQ6IE9XQVNQIENSUyB0ZXN0IGFnZW50DQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZA0KVHJhbnNmZXItRW5jb2Rpbmc6IGNodW5rZWQNCkNvbm5lY3Rpb246IGNsb3NlDQoNCjEwDQpjaHVua2VkX3Byb2JlPW9rDQowDQoNCg=="
+        output:
+          status: 403
+          log:
+            expect_ids: [900031]
+  - test_id: 2
+    desc: "control: the same chunked framing without the probe payload is not blocked"
+    stages:
+      - input:
+          dest_addr: "127.0.0.1"
+          port: 80
+          protocol: "http"
+          # base64("POST / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: OWASP CRS test agent\r\n
+          #        Content-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n
+          #        Connection: close\r\n\r\n3\r\nx=1\r\n0\r\n\r\n")
+          encoded_request: "UE9TVCAvIEhUVFAvMS4xDQpIb3N0OiBsb2NhbGhvc3QNClVzZXItQWdlbnQ6IE9XQVNQIENSUyB0ZXN0IGFnZW50DQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL3gtd3d3LWZvcm0tdXJsZW5jb2RlZA0KVHJhbnNmZXItRW5jb2Rpbmc6IGNodW5rZWQNCkNvbm5lY3Rpb246IGNsb3NlDQoNCjMNCng9MQ0KMA0KDQo="
+        output:
+          status: 200
+          log:
+            no_expect_ids: [900031]

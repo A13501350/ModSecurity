@@ -262,6 +262,7 @@ jobs:
 
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\audit-logging.conf")
           Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\raw-method.conf")
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\chunked-te.conf")
 
         }
         catch {
@@ -401,7 +402,9 @@ jobs:
             Write-Error "albedo.exe not found at $albedoExe"
             exit 1
         }
-        Start-Process -FilePath $albedoExe -ArgumentList "-p", "8080" -WindowStyle Hidden
+        Start-Process -FilePath $albedoExe -ArgumentList "-p", "8080" -WindowStyle Hidden `
+            -RedirectStandardOutput "${{ github.workspace }}\albedo.log" `
+            -RedirectStandardError "${{ github.workspace }}\albedo-error.log"
 
         $ready = $false
         for ($i = 0; $i -lt 30; $i++) {
@@ -454,6 +457,88 @@ jobs:
         }
         exit $ftwExit
 
+    - name: Test chunked Transfer-Encoding
+      shell: pwsh
+      run: |
+        $testDir = "${{ github.workspace }}\iis\tests\chunked-te"
+        $goBinPath = ""
+        if ($env:GOBIN) {
+            $goBinPath = $env:GOBIN
+        } elseif ($env:GOPATH) {
+            $goBinPath = Join-Path $env:GOPATH "bin"
+        } else {
+            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+        }
+
+        & "$goBinPath\go-ftw.exe" run -d $testDir -i "^900031" --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
+        $ftwExit = $LASTEXITCODE
+        Write-Host "go-ftw exit code: $ftwExit"
+
+        # The audit log records the request as IIS received it, which legitimately
+        # carries Transfer-Encoding. What matters is the request IIS forwards: the
+        # module must replace Transfer-Encoding with a Content-Length after
+        # de-chunking. albedo's /inspect endpoint logs the headers and body size
+        # that actually arrived at the backend.
+        $body = "te_probe=forwarded"
+        $raw = "POST /inspect HTTP/1.1`r`n" +
+               "Host: localhost`r`n" +
+               "User-Agent: OWASP CRS test agent`r`n" +
+               "Accept: */*`r`n" +
+               "Content-Type: application/x-www-form-urlencoded`r`n" +
+               "Transfer-Encoding: chunked`r`n" +
+               "Connection: close`r`n`r`n" +
+               "$($body.Length.ToString('x'))`r`n$body`r`n0`r`n`r`n"
+
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.ReceiveTimeout = 15000
+        try {
+            $client.Connect("127.0.0.1", 80)
+            $stream = $client.GetStream()
+            $bytes = [Text.Encoding]::ASCII.GetBytes($raw)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            $reader = New-Object System.IO.StreamReader($stream)
+            $response = $reader.ReadToEnd()
+            Write-Host "--- chunked probe response ---"
+            Write-Host $response
+            $reader.Dispose()
+            $stream.Dispose()
+        } finally {
+            $client.Close()
+        }
+
+        Start-Sleep -Seconds 2
+
+        $albedoLog = "${{ github.workspace }}\albedo.log"
+        if (-not (Test-Path -LiteralPath $albedoLog)) {
+            Write-Host "::error::albedo log not found at $albedoLog"
+            exit 1
+        }
+        Write-Host "--- TAIL OF ALBEDO LOG ---"
+        Get-Content -LiteralPath $albedoLog -Tail 40
+
+        $probeLine = Select-String -LiteralPath $albedoLog -Pattern "request\.body\.length\.value=$($body.Length)" | Select-Object -Last 1
+        if (-not $probeLine) {
+            Write-Host "::error::albedo did not record the /inspect probe (body length $($body.Length))"
+            exit 1
+        }
+        Write-Host "--- albedo record of the forwarded chunked probe ---"
+        Write-Host $probeLine.Line
+
+        if ($probeLine.Line -notmatch "request\.headers\.Content-Length=$($body.Length)") {
+            Write-Host "::error::forwarded request has no Content-Length=$($body.Length)"
+            exit 1
+        }
+        if ($probeLine.Line -match "Transfer-Encoding") {
+            Write-Host "::error::forwarded request still carries Transfer-Encoding"
+            exit 1
+        }
+
+        if ($ftwExit -ne 0) {
+            Write-Host "::error::go-ftw chunked suite failed with exit code $ftwExit"
+            exit $ftwExit
+        }
+
     - name: Test ModSecurity Rules
       shell: pwsh
       run: |
@@ -488,7 +573,8 @@ jobs:
         foreach ($path in @(
             "C:\inetpub\logs\modsec_audit.log",
             "C:\inetpub\logs\LogFiles",
-            "C:\inetpub\logs\FailedReqLogFiles"
+            "C:\inetpub\logs\FailedReqLogFiles",
+            "${{ github.workspace }}\albedo.log"
         )) {
             if (Test-Path -LiteralPath $path) {
                 Copy-Item -LiteralPath $path -Destination $evidenceDir -Recurse -Force -ErrorAction SilentlyContinue
