@@ -455,8 +455,12 @@ jobs:
                         break
                     }
                 }
-                $statusLine = ($sb.ToString() -split "`r`n")[0]
+                $respHead = ($sb.ToString() -split "`r`n`r`n")[0]
+                $statusLine = ($respHead -split "`r`n")[0]
                 Write-Host "[$Name] status line: $statusLine"
+                if ($Name -like "resp *") {
+                    Write-Host "[$Name] response headers:`n$respHead"
+                }
             }
             catch {
                 Write-Host "[$Name] error: $($_.Exception.Message)"
@@ -471,6 +475,24 @@ jobs:
         $duplicateContentType = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nX-CRS-Test: diag-dup-content-type`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Type: application/json`r`nContent-Length: 3`r`nConnection: close`r`n`r`na=1"
         Send-RawRequest -Name "duplicate Content-Type" -Request $duplicateContentType
 
+        $duplicateClSame = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-cl-same`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Length: 3`r`nContent-Length: 3`r`nConnection: close`r`n`r`na=1"
+        Send-RawRequest -Name "duplicate Content-Length (3, 3)" -Request $duplicateClSame
+
+        $duplicateClDiff = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-cl-diff`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Length: 3`r`nContent-Length: 5`r`nConnection: close`r`n`r`na=1"
+        Send-RawRequest -Name "duplicate Content-Length (3, 5)" -Request $duplicateClDiff
+
+        $duplicateTeSame = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-te-same`r`nContent-Type: application/x-www-form-urlencoded`r`nTransfer-Encoding: chunked`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n3`r`na=1`r`n0`r`n`r`n"
+        Send-RawRequest -Name "duplicate Transfer-Encoding (chunked, chunked)" -Request $duplicateTeSame
+
+        $duplicateTeMixed = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-te-mixed`r`nContent-Type: application/x-www-form-urlencoded`r`nTransfer-Encoding: gzip`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n3`r`na=1`r`n0`r`n`r`n"
+        Send-RawRequest -Name "duplicate Transfer-Encoding (gzip, chunked)" -Request $duplicateTeMixed
+
+        $duplicateCookie = "GET / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-cookie`r`nCookie: a=1`r`nCookie: b=2`r`nConnection: close`r`n`r`n"
+        Send-RawRequest -Name "duplicate Cookie" -Request $duplicateCookie
+
+        $duplicateUserAgent = "GET / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: ua-one`r`nUser-Agent: ua-two`r`nAccept: */*`r`nX-CRS-Test: diag-dup-ua`r`nConnection: close`r`n`r`n"
+        Send-RawRequest -Name "duplicate User-Agent" -Request $duplicateUserAgent
+
         $contentLengthAndTe = "POST / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nX-CRS-Test: diag-cl-te`r`nContent-Length: 3`r`nTransfer-Encoding: chunked`r`nConnection: close`r`n`r`n3`r`na=1`r`n0`r`n`r`n"
         Send-RawRequest -Name "Content-Length + Transfer-Encoding" -Request $contentLengthAndTe
 
@@ -482,32 +504,75 @@ jobs:
         $duplicateXTestMarked = "GET / HTTP/1.1`r`nHost: localhost`r`nUser-Agent: OWASP CRS test agent`r`nAccept: */*`r`nX-CRS-Test: diag-dup-x-test`r`nX-Test: one`r`nX-Test: two`r`nConnection: close`r`n`r`n"
         Send-RawRequest -Name "duplicate X-Test (marked)" -Request $duplicateXTestMarked
 
+        # Response-side duplicate header probes via temporary raw backend on 127.0.0.1:8082
+        $webConfigPath = "C:\inetpub\wwwroot\web.config"
+        $origWebConfig = Get-Content -LiteralPath $webConfigPath -Raw
+        $diagRule = '<rule name="DiagRespBackend" stopProcessing="true"><match url="^diag-resp/(.*)" /><action type="Rewrite" url="http://localhost:8082/{R:1}" /></rule>'
+        $diagWebConfig = $origWebConfig -replace '<rule name="ReverseProxyToAlbedo"', "$diagRule`n        <rule name=`"ReverseProxyToAlbedo`""
+        $backendJob = Start-Job -ScriptBlock {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8082)
+            $listener.Start()
+            try {
+                for ($n = 0; $n -lt 10; $n++) {
+                    $c = $listener.AcceptTcpClient()
+                    try {
+                        $s = $c.GetStream()
+                        $buf = New-Object byte[] 4096
+                        $len = $s.Read($buf, 0, $buf.Length)
+                        $reqText = [Text.Encoding]::ASCII.GetString($buf, 0, $len)
+                        $path = (($reqText -split "`r`n")[0] -split " ")[1]
+                        $headers = switch -Wildcard ($path) {
+                            "/set-cookie*" { "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nContent-Length: 2`r`nSet-Cookie: a=1; Path=/`r`nSet-Cookie: b=2; Path=/`r`nConnection: close`r`n`r`nok" }
+                            "/content-encoding*" { "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nContent-Length: 2`r`nContent-Encoding: gzip`r`nContent-Encoding: br`r`nConnection: close`r`n`r`nok" }
+                            "/location*" { "HTTP/1.1 302 Found`r`nContent-Type: text/plain`r`nContent-Length: 2`r`nLocation: http://first.example/`r`nLocation: http://second.example/`r`nConnection: close`r`n`r`nok" }
+                            "/x-resp-test*" { "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nContent-Length: 2`r`nX-Resp-Test: one`r`nX-Resp-Test: two`r`nConnection: close`r`n`r`nok" }
+                            default { "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nContent-Length: 2`r`nConnection: close`r`n`r`nok" }
+                        }
+                        $out = [Text.Encoding]::ASCII.GetBytes($headers)
+                        $s.Write($out, 0, $out.Length)
+                        $s.Flush()
+                    } finally {
+                        $c.Close()
+                    }
+                }
+            } finally {
+                $listener.Stop()
+            }
+        }
+        try {
+            Set-Content -LiteralPath $webConfigPath -Value $diagWebConfig -Encoding UTF8
+            Start-Sleep -Seconds 1
+            foreach ($case in @("set-cookie", "content-encoding", "location", "x-resp-test")) {
+                $req = "GET /diag-resp/$case HTTP/1.1`r`nHost: localhost`r`nUser-Agent: Mozilla/5.0`r`nAccept: */*`r`nX-Diag-Resp: diag-resp-$case`r`nConnection: close`r`n`r`n"
+                Send-RawRequest -Name "resp $case" -Request $req
+            }
+        } finally {
+            Set-Content -LiteralPath $webConfigPath -Value $origWebConfig -Encoding UTF8
+            Stop-Job $backendJob -ErrorAction SilentlyContinue
+            Remove-Job $backendJob -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
+
         Start-Sleep -Seconds 2
         $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
         if (Test-Path -LiteralPath $auditLogPath) {
-            Write-Host "--- audit log tail (headers as ModSecurity received them) ---"
-            Get-Content -LiteralPath $auditLogPath -Tail 120
-            Write-Host "--- diagnostic header lines ---"
-            Get-Content -LiteralPath $auditLogPath -Tail 400 |
-                Select-String -Pattern '^(GET /|POST /|Content-Type:|Content-Length:|Transfer-Encoding:|X-Test:|X-CRS-Test:)' |
-                ForEach-Object { Write-Host $_.Line }
-
+            Write-Host "--- diagnostic transactions in audit log ---"
             $all = @(Get-Content -LiteralPath $auditLogPath)
-            $markerLine = -1
-            for ($i = $all.Count - 1; $i -ge 0; $i--) {
-                if ($all[$i] -match 'diag-dup-x-test') { $markerLine = $i; break }
-            }
-            if ($markerLine -ge 0) {
-                $startIdx = $markerLine
-                while ($startIdx -ge 0 -and $all[$startIdx] -notmatch '^--[0-9a-f]+-A--$') { $startIdx-- }
-                $endIdx = $markerLine
-                while ($endIdx -lt $all.Count -and $all[$endIdx] -notmatch '^--[0-9a-f]+-Z--$') { $endIdx++ }
-                if ($startIdx -lt 0) { $startIdx = 0 }
-                if ($endIdx -ge $all.Count) { $endIdx = $all.Count - 1 }
-                Write-Host "--- duplicate X-Test transaction as ModSecurity recorded it ---"
-                $all[$startIdx..$endIdx] | Select-Object -First 120 | ForEach-Object { Write-Host $_ }
-            } else {
-                Write-Host "No marked duplicate X-Test transaction found in the audit log"
+            $i = 0
+            while ($i -lt $all.Count) {
+                if ($all[$i] -match '^--([0-9a-f]+)-A--$') {
+                    $txStart = $i
+                    $txEnd = $i
+                    while ($txEnd -lt $all.Count -and $all[$txEnd] -notmatch '^--[0-9a-f]+-Z--$') { $txEnd++ }
+                    if ($txEnd -ge $all.Count) { $txEnd = $all.Count - 1 }
+                    $txText = $all[$txStart..$txEnd] -join "`n"
+                    if ($txText -match 'diag-dup-|diag-cl-te|diag-resp-') {
+                        $all[$txStart..$txEnd] | ForEach-Object { Write-Host $_ }
+                    }
+                    $i = $txEnd + 1
+                } else {
+                    $i++
+                }
             }
         }
 
