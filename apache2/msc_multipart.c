@@ -597,17 +597,31 @@ static int multipart_process_part_data(modsec_rec *msr, char **error_msg) {
         if (extract) {
             /* first create a temporary file if we don't have it already */
             if (msr->mpd->mpp->tmp_file_fd == 0) {
+                char *tmp_name = NULL;
+
+                if (msr->txcfg->tmp_dir == NULL) {
+                    *error_msg = apr_pstrdup(msr->mp, "Multipart: SecTmpDir is not configured.");
+                    return -1;
+                }
+
                 /* construct temporary file name */
-                msr->mpd->mpp->tmp_file_name = apr_psprintf(msr->mp, "%s/%s-%s-file-XXXXXX",
+                tmp_name = apr_psprintf(msr->mp, "%s/%s-%s-file-XXXXXX",
                     msr->txcfg->tmp_dir, current_filetime(msr->mp), msr->txid);
-                msr->mpd->mpp->tmp_file_fd = msc_mkstemp_ex(msr->mpd->mpp->tmp_file_name, msr->txcfg->upload_filemode);
+                if (tmp_name == NULL) {
+                    *error_msg = apr_pstrdup(msr->mp, "Multipart: Failed to generate temporary file name.");
+                    return -1;
+                }
+
+                msr->mpd->mpp->tmp_file_fd = msc_mkstemp_ex(tmp_name, msr->txcfg->upload_filemode);
 
                 /* do we have an opened file? */
                 if (msr->mpd->mpp->tmp_file_fd < 0) {
                     *error_msg = apr_psprintf(msr->mp, "Multipart: Failed to create file: %s",
-                        log_escape_nq(msr->mp, msr->mpd->mpp->tmp_file_name));
+                        log_escape_nq(msr->mp, tmp_name));
                     return -1;
                 }
+
+                msr->mpd->mpp->tmp_file_name = tmp_name;
 
                 /* keep track of the files count */
                 msr->mpd->nfiles++;
@@ -741,7 +755,7 @@ static int multipart_process_boundary(modsec_rec *msr, int last_part, char **err
         /* close the temp file */
         if ((msr->mpd->mpp->type == MULTIPART_FILE)
             &&(msr->mpd->mpp->tmp_file_name != NULL)
-            &&(msr->mpd->mpp->tmp_file_fd != 0))
+            &&(msr->mpd->mpp->tmp_file_fd > 0))
         {
             close(msr->mpd->mpp->tmp_file_fd);
             msr->mpd->mpp->tmp_file_fd = -1;
