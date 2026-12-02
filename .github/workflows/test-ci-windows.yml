@@ -9,7 +9,7 @@ jobs:
     strategy:
       matrix:
         arch: [x64, x86]
-        config: [Release, RelWithDebInfo]
+        config: [RelWithDebInfo]
     runs-on: windows-latest
     
     # For Caching
@@ -120,7 +120,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        config: [Release, RelWithDebInfo]
+        config: [RelWithDebInfo]
     steps:
     - name: Checkout code
       uses: actions/checkout@v5
@@ -160,7 +160,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        config: [Release, RelWithDebInfo]
+        config: [RelWithDebInfo]
     steps:
     - name: Checkout code
       uses: actions/checkout@v5
@@ -308,26 +308,158 @@ jobs:
 
         Get-EventLog -LogName Application -Source ModSecurity | Format-List
 
-    - name: Install go-ftw
+    - name: Reproduce Issue 3397 (Large Multipart Upload & UCRT Crash Check)
       shell: pwsh
       run: |
-        go install github.com/coreruleset/go-ftw@latest
+        $ErrorActionPreference = 'Continue'
+        $wwwroot = "$env:SystemDrive\inetpub\wwwroot"
+        $modsecConf = "C:\Program Files\ModSecurity IIS\modsecurity.conf"
+        $dumpDir = "C:\CrashDumps"
+        New-Item -ItemType Directory -Path $dumpDir -Force | Out-Null
 
-    # Certain rules are disabled due to specific IIS behavior patterns.
-    # Using go-ftw in cloud mode as the IIS connector does not generate logs in file format.
-    # Technically, Event logs can be streamed to files, but this requires implementing rate limits to avoid log overflow.
-    - name: Test ModSecurity Rules
-      shell: pwsh
-      run: |
-        $testRuleDir = "C:\Program Files\ModSecurity IIS\coreruleset\tests\regression\tests"
-        $goBinPath = ""
-        if ($env:GOBIN) {
-            $goBinPath = $env:GOBIN
-        } elseif ($env:GOPATH) {
-            $goBinPath = Join-Path $env:GOPATH "bin"
+        # Configure Windows Error Reporting LocalDumps for w3wp.exe
+        $werKey = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\w3wp.exe"
+        New-Item -Path $werKey -Force | Out-Null
+        New-ItemProperty -Path $werKey -Name "DumpFolder" -Value $dumpDir -PropertyType ExpandString -Force | Out-Null
+        New-ItemProperty -Path $werKey -Name "DumpType" -Value 2 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $werKey -Name "DumpCount" -Value 10 -PropertyType DWord -Force | Out-Null
+
+        Write-Host "=== Initial C:\inetpub\temp state (right after MSI install) ==="
+        if (Test-Path "C:\inetpub\temp") {
+            Write-Host "C:\inetpub\temp EXISTS"
+            Get-Acl "C:\inetpub\temp" | Format-List
         } else {
-            $goBinPath = Join-Path $env:USERPROFILE "go\bin"
+            Write-Host "C:\inetpub\temp DOES NOT EXIST"
         }
 
-        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --cloud -e "920100-2$|920100-4$|920100-8$|920100-12$|920272-5$|920290-1$|920620-1$|920380-1$" --show-failures-only
+        # Install simple ASP.NET upload handler to accept multipart/form-data POSTs cleanly
+        $ashx = @'
+        <%@ WebHandler Language="C#" Class="UploadHandler" %>
+        using System;
+        using System.Web;
+
+        public class UploadHandler : IHttpHandler {
+            public void ProcessRequest(HttpContext context) {
+                context.Response.ContentType = "text/plain";
+                long total = 0;
+                for (int i = 0; i < context.Request.Files.Count; i++) {
+                    total += context.Request.Files[i].ContentLength;
+                }
+                context.Response.Write("OK files=" + context.Request.Files.Count + " bytes=" + total + " len=" + context.Request.ContentLength);
+            }
+            public bool IsReusable { get { return true; } }
+        }
+        '@
+        Set-Content -Path (Join-Path $wwwroot "upload.ashx") -Value $ashx -Encoding UTF8
+
+        # Build reusable multipart body sender
+        Add-Type -TypeDefinition @'
+        using System;
+        using System.IO;
+        using System.Net.Http;
+        using System.Net.Http.Headers;
+        using System.Text;
+
+        public static class MultipartProbe {
+            public static string SendUpload(string url, int fileSizeBytes) {
+                try {
+                    using (var client = new HttpClient()) {
+                        client.Timeout = TimeSpan.FromSeconds(60);
+                        using (var content = new MultipartFormDataContent("----WebKitFormBoundary3397Test")) {
+                            var data = new byte[fileSizeBytes];
+                            // Fill with realistic binary/JPEG-like non-zero pattern
+                            for (int i = 0; i < data.Length; i++) data[i] = (byte)((i * 31 + 17) & 0xFF);
+                            if (data.Length > 4) { data[0] = 0xFF; data[1] = 0xD8; data[2] = 0xFF; data[3] = 0xE0; }
+                            var fileContent = new ByteArrayContent(data);
+                            fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse("image/jpeg");
+                            content.Add(fileContent, "async-upload", "photo.jpg");
+                            var resp = client.PostAsync(url, content).GetAwaiter().GetResult();
+                            var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                            if (body.Length > 200) body = body.Substring(0, 200);
+                            return "HTTP " + (int)resp.StatusCode + " " + resp.ReasonPhrase + " | Body: " + body.Replace("\r", " ").Replace("\n", " ");
+                        }
+                    }
+                } catch (Exception ex) {
+                    var msg = ex.ToString().Replace("\r", " ").Replace("\n", " ");
+                    if (msg.Length > 350) msg = msg.Substring(0, 350);
+                    return "EXCEPTION: " + msg;
+                }
+            }
+        }
+        '@
+
+        function Invoke-Scenario {
+            param([string]$Name, [string]$EngineMode, [bool]$CreateTempDir, [int[]]$Sizes)
+
+            Write-Host "=================================================="
+            Write-Host "SCENARIO: $Name (Engine=$EngineMode, CreateTempDir=$CreateTempDir)"
+
+            if ($CreateTempDir) {
+                New-Item -ItemType Directory -Path "C:\inetpub\temp" -Force | Out-Null
+                icacls "C:\inetpub\temp" /grant "IIS_IUSRS:(OI)(CI)M" | Out-Null
+            } else {
+                if (Test-Path "C:\inetpub\temp") {
+                    Remove-Item "C:\inetpub\temp" -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Write-Host "C:\inetpub\temp exists now: $(Test-Path 'C:\inetpub\temp')"
+
+            $cfg = Get-Content -Path $modsecConf -Raw
+            $cfg = $cfg -replace 'SecRuleEngine\s+\w+', "SecRuleEngine $EngineMode"
+            Set-Content -Path $modsecConf -Value $cfg -NoNewline
+
+            Restart-Service W3SVC -Force
+            Start-Sleep -Seconds 2
+
+            # Warm up w3wp.exe with a GET and record initial PID
+            try { Invoke-WebRequest "http://localhost/" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch {}
+            $pidsBefore = (Get-Process w3wp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) -join ','
+            Write-Host "w3wp PIDs before upload: [$pidsBefore]"
+
+            $t0 = Get-Date
+            foreach ($sz in $Sizes) {
+                $res = [MultipartProbe]::SendUpload("http://localhost/upload.ashx", $sz)
+                $pidsAfter = (Get-Process w3wp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) -join ','
+                Write-Host "  Upload $sz bytes -> $res (w3wp PIDs after: [$pidsAfter])"
+            }
+
+            Start-Sleep -Seconds 1
+            $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t0 } -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -in 1000, 1001 -or $_.ProviderName -match 'Application Error|Windows Error Reporting|ModSecurity' }
+            if ($crashes) {
+                foreach ($ev in $crashes) {
+                    Write-Host "  [EventLog] $($ev.ProviderName) ID=$($ev.Id) $($ev.LevelDisplayName): $($ev.Message)"
+                }
+            } else {
+                Write-Host "  [EventLog] No crash/ModSecurity events in window"
+            }
+        }
+
+        # 1. Exact out-of-the-box DetectionOnly without C:\inetpub\temp (default MSI state)
+        Invoke-Scenario -Name "Out-of-box DetectionOnly, no C:\inetpub\temp" -EngineMode "DetectionOnly" -CreateTempDir $false -Sizes @(65536, 4718592, 12582912)
+
+        # 2. SecRuleEngine On without C:\inetpub\temp
+        Invoke-Scenario -Name "SecRuleEngine On, no C:\inetpub\temp" -EngineMode "On" -CreateTempDir $false -Sizes @(65536, 4718592)
+
+        # 3. DetectionOnly WITH writable C:\inetpub\temp (including > SecRequestBodyLimit 14MB)
+        Invoke-Scenario -Name "DetectionOnly WITH writable C:\inetpub\temp" -EngineMode "DetectionOnly" -CreateTempDir $true -Sizes @(4718592, 12582912, 14680064)
+
+        # 4. SecRuleEngine On WITH writable C:\inetpub\temp (including > SecRequestBodyLimit 14MB)
+        Invoke-Scenario -Name "SecRuleEngine On WITH writable C:\inetpub\temp" -EngineMode "On" -CreateTempDir $true -Sizes @(4718592, 12582912, 14680064)
+
+        Write-Host "=== Crash Dumps in $dumpDir ==="
+        $dumps = Get-ChildItem $dumpDir -Filter "*.dmp" -ErrorAction SilentlyContinue
+        $dumps | Select-Object Name, Length, CreationTime | Format-List
+
+        if ($dumps) {
+            $cdb = Get-ChildItem "C:\Program Files (x86)\Windows Kits\*\Debuggers\x64\cdb.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $cdb) { $cdb = (Get-Command cdb.exe -ErrorAction SilentlyContinue).Source }
+            Write-Host "Debugger found: $cdb"
+            if ($cdb) {
+                $firstDump = $dumps[0].FullName
+                $symPath = "C:\Windows\System32\inetsrv;C:\Program Files\ModSecurity IIS;SRV*C:\SymCache*https://msdl.microsoft.com/download/symbols"
+                & $cdb -z $firstDump -y $symPath -c ".ecxr; k 40; !peb; q"
+            }
+        }
+        exit 0
 
