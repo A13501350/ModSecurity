@@ -308,7 +308,19 @@ jobs:
 
         Get-EventLog -LogName Application -Source ModSecurity | Format-List
 
-    - name: Reproduce Issue 3397 (Large Multipart Upload & UCRT Crash Check)
+    - name: Install go-ftw
+      shell: pwsh
+      run: |
+        go install github.com/coreruleset/go-ftw@latest
+
+    - name: Test ModSecurity Rules
+      shell: pwsh
+      run: |
+        $testRuleDir = "C:\Program Files\ModSecurity IIS\coreruleset\tests\regression\tests"
+        $goBinPath = if ($env:GOBIN) { $env:GOBIN } elseif ($env:GOPATH) { Join-Path $env:GOPATH "bin" } else { Join-Path $env:USERPROFILE "go\bin" }
+        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --cloud -e "920100-2$|920100-4$|920100-8$|920100-12$|920272-5$|920290-1$|920620-1$|920380-1$" --show-failures-only
+
+    - name: Verify Issue 3397 Fix (Large Multipart Upload & UCRT Crash Check)
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Continue'
@@ -389,10 +401,10 @@ jobs:
         '@
 
         function Invoke-Scenario {
-            param([string]$Name, [string]$EngineMode, [string]$TmpDirMode, [int[]]$Sizes)
+            param([string]$Name, [string]$EngineMode, [string]$TmpDirMode, [string]$LimitAction = "Reject", [int[]]$Sizes)
 
             Write-Host "=================================================="
-            Write-Host "SCENARIO: $Name (Engine=$EngineMode, TmpDirMode=$TmpDirMode)"
+            Write-Host "SCENARIO: $Name (Engine=$EngineMode, TmpDirMode=$TmpDirMode, LimitAction=$LimitAction)"
 
             $tmpDir = "c:\inetpub\temp\"
             if ($TmpDirMode -eq "Writable") {
@@ -402,10 +414,13 @@ jobs:
             } elseif ($TmpDirMode -eq "Missing") {
                 if (Test-Path "C:\inetpub\modsec_missing") { Remove-Item "C:\inetpub\modsec_missing" -Recurse -Force }
                 $tmpDir = "C:\inetpub\modsec_missing\"
+            } elseif ($TmpDirMode -eq "None") {
+                $tmpDir = "none"
             }
 
             $cfg = Get-Content -Path $modsecConf -Raw
             $cfg = $cfg -replace 'SecRuleEngine\s+\w+', "SecRuleEngine $EngineMode"
+            $cfg = $cfg -replace 'SecRequestBodyLimitAction\s+\w+', "SecRequestBodyLimitAction $LimitAction"
             $cfg = $cfg -replace '(?m)^SecTmpDir\s+.*$', "SecTmpDir $tmpDir"
             Set-Content -Path $modsecConf -Value $cfg -NoNewline
 
@@ -457,6 +472,12 @@ jobs:
         # 5. SecRuleEngine DetectionOnly with Missing SecTmpDir
         Invoke-Scenario -Name "DetectionOnly WITH missing SecTmpDir" -EngineMode "DetectionOnly" -TmpDirMode "Missing" -Sizes @(65536, 4718592)
 
+        # 6. SecRuleEngine On + ProcessPartial with Missing SecTmpDir
+        Invoke-Scenario -Name "SecRuleEngine On + ProcessPartial WITH missing SecTmpDir" -EngineMode "On" -TmpDirMode "Missing" -LimitAction "ProcessPartial" -Sizes @(65536, 4718592)
+
+        # 7. SecRuleEngine DetectionOnly with SecTmpDir none
+        Invoke-Scenario -Name "DetectionOnly WITH SecTmpDir none" -EngineMode "DetectionOnly" -TmpDirMode "None" -Sizes @(65536, 4718592)
+
         Write-Host "=== Crash Dumps in $dumpDir ==="
         $dumps = Get-ChildItem $dumpDir -Filter "*.dmp" -ErrorAction SilentlyContinue
         $dumps | Select-Object Name, Length, CreationTime | Format-List
@@ -470,6 +491,16 @@ jobs:
                 $symPath = "C:\Windows\System32\inetsrv;C:\Program Files\ModSecurity IIS;SRV*C:\SymCache*https://msdl.microsoft.com/download/symbols"
                 & $cdb -z $firstDump -y $symPath -c ".ecxr; k 40; !peb; q"
             }
+            Write-Error "w3wp.exe crashed during test!"
+            exit 1
         }
+        $appErrors = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'w3wp\.exe' }
+        if ($appErrors) {
+            $appErrors | Format-List
+            Write-Error "Application Error 1000 found for w3wp.exe!"
+            exit 1
+        }
+        Write-Host "PASS: Zero w3wp.exe crashes across all scenarios."
         exit 0
 
