@@ -441,37 +441,99 @@ jobs:
         $ftwExit = $LASTEXITCODE
         Write-Host "go-ftw exit code: $ftwExit"
 
-        # Independent proof that the connector forwards the redirect target:
-        # go-ftw does not follow redirects, and neither does this client.
+        # Independent proof that the connector forwards the redirect target across phases
+        # and rejects invalid/oversized Location headers without spamming Event Viewer.
+        $evStart = Get-Date
         Add-Type -AssemblyName System.Net.Http
         $handler = New-Object System.Net.Http.HttpClientHandler
         $handler.AllowAutoRedirect = $false
         $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
-        try {
-            $response = $client.GetAsync("http://localhost/?redirect=1").GetAwaiter().GetResult()
-            $statusCode = [int]$response.StatusCode
-            $locationHeader = $response.Headers.Location
-            if ($null -eq $locationHeader) {
-                $locationValue = "<none>"
-            } else {
-                $locationValue = $locationHeader.OriginalString
+        function Assert-RedirectProbe {
+            param([string]$Name, [System.Net.Http.HttpRequestMessage]$Req, [int]$ExpectedStatus, [string]$ExpectedLocation)
+            $resp = $client.SendAsync($Req).GetAwaiter().GetResult()
+            $code = [int]$resp.StatusCode
+            $loc = if ($null -eq $resp.Headers.Location) { "<none>" } else { $resp.Headers.Location.OriginalString }
+            $injected = if ($resp.Headers.Contains("X-Injected")) { "present" } else { "absent" }
+            Write-Host "[$Name] status=$code location=$loc X-Injected=$injected"
+            if ($code -ne $ExpectedStatus) {
+                Write-Host "::error::[$Name] expected status $ExpectedStatus, got $code"
+                exit 1
             }
-            Write-Host "HttpClient status: $statusCode"
-            Write-Host "HttpClient Location: $locationValue"
-        } catch {
-            Write-Host "::error::Redirect request failed: $($_.Exception.Message)"
-            exit 1
+            if ($ExpectedLocation -eq "") {
+                if ($null -ne $resp.Headers.Location) {
+                    Write-Host "::error::[$Name] expected no Location header, got '$loc'"
+                    exit 1
+                }
+            } elseif ($loc -ne $ExpectedLocation) {
+                Write-Host "::error::[$Name] expected Location '$ExpectedLocation', got '$loc'"
+                exit 1
+            }
+            if ($resp.Headers.Contains("X-Injected")) {
+                Write-Host "::error::[$Name] header injection succeeded!"
+                exit 1
+            }
+        }
+        try {
+            $r1 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=p1")
+            $r1.Headers.Add("X-Diag-Redirect", "p1")
+            Assert-RedirectProbe -Name "phase-1 redirect" -Req $r1 -ExpectedStatus 302 -ExpectedLocation "/redirected-p1"
+
+            $r2 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=1")
+            $r2.Headers.Add("X-Diag-Redirect", "p2")
+            Assert-RedirectProbe -Name "phase-2 redirect" -Req $r2 -ExpectedStatus 302 -ExpectedLocation "/redirected"
+
+            $rMacro = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=macro&next=ok")
+            $rMacro.Headers.Add("X-Diag-Redirect", "macro-ok")
+            Assert-RedirectProbe -Name "phase-2 macro valid" -Req $rMacro -ExpectedStatus 302 -ExpectedLocation "/login?next=ok"
+
+            $rCrlf = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=macro&next=a%0d%0aX-Injected:%201")
+            $rCrlf.Headers.Add("X-Diag-Redirect", "macro-crlf")
+            Assert-RedirectProbe -Name "phase-2 macro CRLF" -Req $rCrlf -ExpectedStatus 500 -ExpectedLocation ""
+
+            $rCtrl = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=macro&next=a%01b")
+            $rCtrl.Headers.Add("X-Diag-Redirect", "macro-ctrl")
+            Assert-RedirectProbe -Name "phase-2 macro ctrl-char" -Req $rCtrl -ExpectedStatus 500 -ExpectedLocation ""
+
+            $rDel = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/?redirect=macro&next=a%7fb")
+            $rDel.Headers.Add("X-Diag-Redirect", "macro-del")
+            Assert-RedirectProbe -Name "phase-2 macro DEL" -Req $rDel -ExpectedStatus 500 -ExpectedLocation ""
+
+            $bigNext = "x" * 66000
+            $rBig = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "http://localhost/")
+            $rBig.Headers.Add("X-Diag-Redirect", "macro-oversized")
+            $rBig.Content = [System.Net.Http.StringContent]::new("redirect=macro&next=$bigNext", [System.Text.Encoding]::ASCII, "application/x-www-form-urlencoded")
+            Assert-RedirectProbe -Name "phase-2 macro oversized" -Req $rBig -ExpectedStatus 500 -ExpectedLocation ""
+
+            $r3 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/capabilities?redirect=p3")
+            $r3.Headers.Add("X-Diag-Redirect", "p3")
+            Assert-RedirectProbe -Name "phase-3 redirect" -Req $r3 -ExpectedStatus 302 -ExpectedLocation "/redirected-p3"
+
+            $r4 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "http://localhost/capabilities?redirect=p4")
+            $r4.Headers.Add("X-Diag-Redirect", "p4")
+            Assert-RedirectProbe -Name "phase-4 redirect" -Req $r4 -ExpectedStatus 302 -ExpectedLocation "/redirected-p4"
         } finally {
             $client.Dispose()
         }
 
-        if ($statusCode -ne 302) {
-            Write-Host "::error::Expected status 302 but got $statusCode"
+        Start-Sleep -Seconds 2
+        $evErrors = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'ModSecurity'; StartTime = $evStart } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'redirect Location' }
+        if ($evErrors) {
+            Write-Host "::error::Unexpected Event Viewer entry written for redirect Location validation"
+            $evErrors | Format-List
             exit 1
         }
-        if ($locationValue -ne "/redirected") {
-            Write-Host "::error::Expected Location '/redirected' but got '$locationValue'"
-            exit 1
+        Write-Host "PASS: No Event Viewer spam from redirect Location rejections"
+
+        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
+        if (Test-Path -LiteralPath $auditLogPath) {
+            $crlfTx = Select-String -Path $auditLogPath -Pattern 'redirect Location header contains invalid characters or length'
+            Write-Host "Audit log 500 reason matches: $($crlfTx.Count)"
+            if ($crlfTx.Count -lt 4) {
+                Write-Host "::error::Expected at least 4 audit log entries explaining 500 fallback, found $($crlfTx.Count)"
+                exit 1
+            }
+            $crlfTx | Select-Object -First 4 | ForEach-Object { Write-Host $_.Line }
         }
 
         exit $ftwExit

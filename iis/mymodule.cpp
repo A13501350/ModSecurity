@@ -293,6 +293,62 @@ REQUEST_STORED_CONTEXT *RetrieveIISContext(request_rec *r)
     return NULL;
 }
 
+static bool IsValidRedirectLocation(const char *location, size_t *outLen)
+{
+    if(location == nullptr)
+        return false;
+
+    size_t len = strlen(location);
+    if(len == 0 || len > (size_t)USHRT_MAX)
+        return false;
+
+    for(size_t i = 0; i < len; i++)
+    {
+        unsigned char ch = (unsigned char)location[i];
+        if((ch < 0x20 && ch != '\t') || ch == 0x7f)
+            return false;
+    }
+
+    *outLen = len;
+    return true;
+}
+
+static void ApplyInterventionResponse(IHttpContext *pHttpContext, request_rec *r, int status)
+{
+    IHttpResponse *pResponse = pHttpContext->GetResponse();
+    const char *location = apr_table_get(r->headers_out, "Location");
+
+    if(location != nullptr)
+    {
+        size_t locationLen = 0;
+        if(!IsValidRedirectLocation(location, &locationLen))
+        {
+            modsecLogInterventionError(r, 500,
+                "Access denied with code 500 (redirect Location header contains invalid characters or length).");
+            pResponse->SetStatus(500, "ModSecurity Internal Error");
+            return;
+        }
+
+        HRESULT hr = pResponse->SetStatus(status, "ModSecurity Action");
+        if(SUCCEEDED(hr))
+        {
+            hr = pResponse->SetHeader(
+                HttpHeaderLocation, location, (USHORT)locationLen, TRUE);
+        }
+
+        if(FAILED(hr))
+        {
+            modsecLogInterventionError(r, 500,
+                "Access denied with code 500 (failed to set redirect Location header).");
+            pResponse->Clear();
+            pResponse->SetStatus(500, "ModSecurity Internal Error");
+        }
+        return;
+    }
+
+    pResponse->SetStatus(status, "ModSecurity Action");
+}
+
 
 HRESULT CMyHttpModule::ReadFileChunk(HTTP_DATA_CHUNK *chunk, char *buf)
 {
@@ -671,49 +727,10 @@ Finished:
 	//
 	if(status != 0 && status != -1)
 	{
-		// A response-phase `redirect` action sets the status and stores the
-		// target in the APR header table. Clear() only resets the IIS response
-		// object, so the Location value is still readable afterwards.
-		const char *location = apr_table_get(rsc->m_pRequestRec->headers_out, "Location");
-		size_t locationLen = 0;
-		bool internalError = false;
-
-		if(location != nullptr)
-		{
-			locationLen = strlen(location);
-
-			// Reject macro-expanded targets that cannot be forwarded safely:
-			// CR/LF would allow header injection, and SetHeader() takes a
-			// USHORT length, so an empty or oversized value must not be
-			// silently truncated.
-			if(strpbrk(location, "\r\n") != nullptr ||
-			   locationLen == 0 ||
-			   locationLen >= (size_t)USHRT_MAX)
-			{
-				WriteEventViewerLog(
-					"ModSecurity: redirect Location header is invalid (CR/LF or bad length); returning 500.",
-					EVENTLOG_ERROR_TYPE);
-				internalError = true;
-			}
-		}
-
+		// Clear() only resets the IIS response object; rsc->m_pRequestRec->headers_out
+		// still holds the Location target written by perform_interception().
 		pHttpContext->GetResponse()->Clear();
-
-		if(internalError)
-		{
-			pHttpContext->GetResponse()->SetStatus(500, "ModSecurity Internal Error");
-		}
-		else
-		{
-			pHttpContext->GetResponse()->SetStatus(status, "ModSecurity Action");
-
-			if(location != nullptr)
-			{
-				pHttpContext->GetResponse()->SetHeader(
-					HttpHeaderLocation, location, (USHORT)locationLen, TRUE);
-			}
-		}
-
+		ApplyInterventionResponse(pHttpContext, rsc->m_pRequestRec, status);
 		pHttpContext->SetRequestHandled();
 
 		rsc->FinishRequest();
@@ -1110,27 +1127,7 @@ CMyHttpModule::OnBeginRequest(
 
 	if(status != DECLINED)
 	{
-		pHttpContext->GetResponse()->SetStatus(status, "ModSecurity Action");
-
-		const char *location = apr_table_get(r->headers_out, "Location");
-
-		if(location != nullptr)
-		{
-			if(strpbrk(location, "\r\n") != nullptr)
-			{
-				// Reject macro-expanded redirect targets containing CR/LF.
-				WriteEventViewerLog(
-					"ModSecurity: redirect Location header contains CR/LF; returning 500.",
-					EVENTLOG_ERROR_TYPE);
-				pHttpContext->GetResponse()->SetStatus(500, "ModSecurity Internal Error");
-			}
-			else
-			{
-				pHttpContext->GetResponse()->SetHeader(
-					HttpHeaderLocation, location, (USHORT)strlen(location), TRUE);
-			}
-		}
-
+		ApplyInterventionResponse(pHttpContext, r, status);
 		pHttpContext->SetRequestHandled();
 
 		hr = E_FAIL;
