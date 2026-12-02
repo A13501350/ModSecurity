@@ -389,32 +389,34 @@ jobs:
         '@
 
         function Invoke-Scenario {
-            param([string]$Name, [string]$EngineMode, [bool]$CreateTempDir, [int[]]$Sizes)
+            param([string]$Name, [string]$EngineMode, [string]$TmpDirMode, [int[]]$Sizes)
 
             Write-Host "=================================================="
-            Write-Host "SCENARIO: $Name (Engine=$EngineMode, CreateTempDir=$CreateTempDir)"
+            Write-Host "SCENARIO: $Name (Engine=$EngineMode, TmpDirMode=$TmpDirMode)"
 
-            if ($CreateTempDir) {
-                New-Item -ItemType Directory -Path "C:\inetpub\temp" -Force | Out-Null
-                icacls "C:\inetpub\temp" /grant "IIS_IUSRS:(OI)(CI)M" | Out-Null
-            } else {
-                if (Test-Path "C:\inetpub\temp") {
-                    Remove-Item "C:\inetpub\temp" -Recurse -Force -ErrorAction SilentlyContinue
-                }
+            $tmpDir = "c:\inetpub\temp\"
+            if ($TmpDirMode -eq "Writable") {
+                New-Item -ItemType Directory -Path "C:\inetpub\modsec_temp" -Force | Out-Null
+                icacls "C:\inetpub\modsec_temp" /grant "IIS_IUSRS:(OI)(CI)M" | Out-Null
+                $tmpDir = "C:\inetpub\modsec_temp\"
+            } elseif ($TmpDirMode -eq "Missing") {
+                if (Test-Path "C:\inetpub\modsec_missing") { Remove-Item "C:\inetpub\modsec_missing" -Recurse -Force }
+                $tmpDir = "C:\inetpub\modsec_missing\"
             }
-            Write-Host "C:\inetpub\temp exists now: $(Test-Path 'C:\inetpub\temp')"
 
             $cfg = Get-Content -Path $modsecConf -Raw
             $cfg = $cfg -replace 'SecRuleEngine\s+\w+', "SecRuleEngine $EngineMode"
+            $cfg = $cfg -replace '(?m)^SecTmpDir\s+.*$', "SecTmpDir $tmpDir"
             Set-Content -Path $modsecConf -Value $cfg -NoNewline
 
             Restart-Service W3SVC -Force
             Start-Sleep -Seconds 2
+            & "$env:SystemRoot\system32\inetsrv\appcmd.exe" start apppool /apppool.name:"DefaultAppPool" 2>$null | Out-Null
 
             # Warm up w3wp.exe with a GET and record initial PID
-            try { Invoke-WebRequest "http://localhost/" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch {}
+            $warm = Invoke-WebRequest "http://localhost/" -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 10
             $pidsBefore = (Get-Process w3wp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) -join ','
-            Write-Host "w3wp PIDs before upload: [$pidsBefore]"
+            Write-Host "Warmup GET / -> $($warm.StatusCode), w3wp PIDs before upload: [$pidsBefore]"
 
             $t0 = Get-Date
             foreach ($sz in $Sizes) {
@@ -423,7 +425,7 @@ jobs:
                 Write-Host "  Upload $sz bytes -> $res (w3wp PIDs after: [$pidsAfter])"
             }
 
-            Start-Sleep -Seconds 1
+            Start-Sleep -Seconds 2
             $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t0 } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Id -in 1000, 1001 -or $_.ProviderName -match 'Application Error|Windows Error Reporting|ModSecurity' }
             if ($crashes) {
@@ -433,19 +435,27 @@ jobs:
             } else {
                 Write-Host "  [EventLog] No crash/ModSecurity events in window"
             }
+            $sysEv = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $t0 } -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProviderName -match 'WAS|W3SVC' }
+            foreach ($ev in $sysEv) {
+                Write-Host "  [SystemLog] $($ev.ProviderName) ID=$($ev.Id): $($ev.Message)"
+            }
         }
 
-        # 1. Exact out-of-the-box DetectionOnly without C:\inetpub\temp (default MSI state)
-        Invoke-Scenario -Name "Out-of-box DetectionOnly, no C:\inetpub\temp" -EngineMode "DetectionOnly" -CreateTempDir $false -Sizes @(65536, 4718592, 12582912)
+        # 1. Exact out-of-the-box DetectionOnly with default SecTmpDir c:\inetpub\temp\ (unwritable to AppPool)
+        Invoke-Scenario -Name "Out-of-box DetectionOnly, default c:\inetpub\temp\" -EngineMode "DetectionOnly" -TmpDirMode "Default" -Sizes @(65536, 4718592, 12582912)
 
-        # 2. SecRuleEngine On without C:\inetpub\temp
-        Invoke-Scenario -Name "SecRuleEngine On, no C:\inetpub\temp" -EngineMode "On" -CreateTempDir $false -Sizes @(65536, 4718592)
+        # 2. SecRuleEngine On with default SecTmpDir c:\inetpub\temp\ (unwritable to AppPool)
+        Invoke-Scenario -Name "SecRuleEngine On, default c:\inetpub\temp\" -EngineMode "On" -TmpDirMode "Default" -Sizes @(65536, 4718592)
 
-        # 3. DetectionOnly WITH writable C:\inetpub\temp (including > SecRequestBodyLimit 14MB)
-        Invoke-Scenario -Name "DetectionOnly WITH writable C:\inetpub\temp" -EngineMode "DetectionOnly" -CreateTempDir $true -Sizes @(4718592, 12582912, 14680064)
+        # 3. DetectionOnly WITH writable SecTmpDir (including > SecRequestBodyLimit 14MB)
+        Invoke-Scenario -Name "DetectionOnly WITH writable SecTmpDir" -EngineMode "DetectionOnly" -TmpDirMode "Writable" -Sizes @(4718592, 12582912, 14680064)
 
-        # 4. SecRuleEngine On WITH writable C:\inetpub\temp (including > SecRequestBodyLimit 14MB)
-        Invoke-Scenario -Name "SecRuleEngine On WITH writable C:\inetpub\temp" -EngineMode "On" -CreateTempDir $true -Sizes @(4718592, 12582912, 14680064)
+        # 4. SecRuleEngine On WITH writable SecTmpDir (including > SecRequestBodyLimit 14MB)
+        Invoke-Scenario -Name "SecRuleEngine On WITH writable SecTmpDir" -EngineMode "On" -TmpDirMode "Writable" -Sizes @(4718592, 12582912, 14680064)
+
+        # 5. SecRuleEngine DetectionOnly with Missing SecTmpDir
+        Invoke-Scenario -Name "DetectionOnly WITH missing SecTmpDir" -EngineMode "DetectionOnly" -TmpDirMode "Missing" -Sizes @(65536, 4718592)
 
         Write-Host "=== Crash Dumps in $dumpDir ==="
         $dumps = Get-ChildItem $dumpDir -Filter "*.dmp" -ErrorAction SilentlyContinue
