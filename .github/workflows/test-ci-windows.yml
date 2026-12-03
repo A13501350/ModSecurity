@@ -516,12 +516,32 @@ jobs:
         $failIds = $failIds | Sort-Object -Unique
         Write-Host "go-ftw failing/failed-to-run ids: $($failIds.Count)"
 
-        if ($failIds.Count -gt 0 -and $failIds.Count -le 500) {
+        if ($failIds.Count -gt 0 -and $failIds.Count -le 2500) {
             $failRegex = "^(" + ($failIds -join "|") + ")$"
             "=== debug re-run of $($failIds.Count) failing ids ===" | Out-File -FilePath $outputFile -Append -Encoding utf8
             $dbg = & "$goBinPath\go-ftw.exe" @baseArgs --debug --include $failRegex 2>&1
             $dbg | Tee-Object -FilePath $outputFile -Append
             "=== debug re-run exit=$LASTEXITCODE ===" | Add-Content -Path $outputFile
+
+            # One invocation per representative id: with --debug the reason
+            # line carries no test id, so a per-test run is the only
+            # unambiguous way to label the failure cause.
+            $sampleIds = @(
+                "920100-2", "920180-1", "920200-3", "921110-12", "921190-1",
+                "930100-5", "931100-5", "932120-1", "932130-1", "932140-1",
+                "932160-1", "932200-1", "932235-1", "932236-1", "932300-1",
+                "932390-1", "933111-1", "933120-1", "933150-1", "933160-1",
+                "933180-2", "933210-3", "934101-5", "941100-7", "941310-13",
+                "942100-15", "942521-19", "943100-3", "944100-13", "944120-8",
+                "944130-6", "944300-6"
+            )
+            foreach ($sid in $sampleIds) {
+                if ($failIds -notcontains $sid) { continue }
+                "=== sample $sid ===" | Add-Content -Path $outputFile
+                $so = & "$goBinPath\go-ftw.exe" @baseArgs --debug --include "^$([regex]::Escape($sid))$" 2>&1
+                $so | Select-String -Pattern 'DBG|💥|^Error' | ForEach-Object { $_.Line } |
+                    Tee-Object -FilePath $outputFile -Append
+            }
         }
 
         $gOut = Get-Content -Path $outputFile -ErrorAction SilentlyContinue
