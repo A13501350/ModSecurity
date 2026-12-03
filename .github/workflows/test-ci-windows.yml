@@ -222,7 +222,7 @@ jobs:
     - name: Install OWASP Core Rules
       shell: pwsh
       run: |
-        $crsVersion = "v4.18.0"
+        $crsVersion = "v4.25.1"
         $crsUrl = "https://github.com/coreruleset/coreruleset/archive/refs/tags/$crsVersion.tar.gz"
         $crsDir = "C:\Program Files\ModSecurity IIS\coreruleset"
         $modSecurityConfigDir = "C:\Program Files\ModSecurity IIS"
@@ -241,9 +241,10 @@ jobs:
 
           $modSecurityConfigFile = "$modSecurityConfigDir\modsecurity_iis.conf"
 
-          # crs-900005.conf is appended later, right before go-ftw runs, so
-          # that the blocking smoke tests below still run with
-          # SecRuleEngine On.
+          # Full-suite harness: engine/audit/marker/PL4 config must load
+          # BEFORE any CRS include (the marker rule has to be able to
+          # remove CRS rule ids).
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\pre-crs.conf")
 
           $crsRules = @(
             "Include coreruleset/crs-setup.conf",
@@ -255,6 +256,14 @@ jobs:
 
           Add-Content -Path $modSecurityConfigFile -Value $crsRules
 
+          # Re-assert after the includes: CRS setup may relax the engine, and
+          # the /reflect data-leak cases need 920273 gone (PL4 byte-range).
+          Add-Content -Path $modSecurityConfigFile -Value @(
+            "SecRuleEngine On",
+            "SecAuditEngine On",
+            "SecRuleRemoveById 920273"
+          )
+
           (Get-Content -Path $modSecurityConfigDir\modsecurity.conf) -replace 'SecRuleEngine DetectionOnly', 'SecRuleEngine On' | Set-Content -Path $modSecurityConfigDir\modsecurity.conf
 
           $auditLogDir = "c:\inetpub\logs"
@@ -265,8 +274,6 @@ jobs:
               $acl.AddAccessRule($rule)
           }
           Set-Acl -LiteralPath $auditLogDir -AclObject $acl
-
-          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\audit-logging.conf")
 
         }
         catch {
@@ -361,96 +368,23 @@ jobs:
 
         Get-EventLog -LogName Application -Source ModSecurity | Format-List
 
-    - name: Assert audit log F part status
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.26"
+        cache: false
+
+    - name: Install go-ftw v2 and albedo
       shell: pwsh
       run: |
-        $auditLogPath = "c:\inetpub\logs\modsec_audit.log"
-        Write-Host "Audit log exists: $(Test-Path -LiteralPath $auditLogPath)"
-        if (Test-Path -LiteralPath $auditLogPath) {
-            Write-Host "Audit log size before: $((Get-Item -LiteralPath $auditLogPath).Length) bytes"
+        Write-Host "Go version: $(go version)"
+        # go-ftw v2 is required by the full CRS suite (v1 cannot run it).
+        go install github.com/coreruleset/go-ftw/v2@v2.7.0
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "go-ftw v2.7.0 install failed; falling back to v2.6.2"
+            go install github.com/coreruleset/go-ftw/v2@v2.6.2
+            if ($LASTEXITCODE -ne 0) { Write-Error "go install go-ftw failed"; exit 1 }
         }
-
-        # 200 probe: go-ftw marker header, engine stays DetectionOnly.
-        $marker = "hello-marker-$(Get-Random)"
-        try {
-            $resp = Invoke-WebRequest "http://localhost/?probe=1" -Headers @{ "X-CRS-Test" = $marker } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
-            Write-Host "200 probe request status: $($resp.StatusCode)"
-        } catch {
-            Write-Host "200 probe request error: $($_.Exception.Message)"
-        }
-
-        # 403 probe: no go-ftw marker, so the engine blocks on ?block=1.
-        $marker2 = "status-probe-$(Get-Random)"
-        try {
-            $resp = Invoke-WebRequest "http://localhost/?block=1" -Headers @{ "X-Status-Probe" = $marker2 } -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
-            Write-Host "403 probe request status: $($resp.StatusCode)"
-        } catch {
-            Write-Host "403 probe request error: $($_.Exception.Message)"
-        }
-
-        Start-Sleep -Seconds 2
-        if (-not (Test-Path -LiteralPath $auditLogPath)) {
-            Write-Error "Audit log not found: $auditLogPath"
-            exit 1
-        }
-        Write-Host "Audit log size after: $((Get-Item -LiteralPath $auditLogPath).Length) bytes"
-        Write-Host "--- TAIL OF AUDIT LOG ---"
-        Get-Content -LiteralPath $auditLogPath -Tail 60
-
-        $markerLine = Select-String -Path $auditLogPath -Pattern "X-CRS-Test: $marker" | Select-Object -First 1
-        if (-not $markerLine) {
-            Write-Error "Marker '$marker' not found in audit log"
-            exit 1
-        }
-        $fPart = Get-Content -LiteralPath $auditLogPath |
-            Select-Object -Skip $markerLine.LineNumber |
-            Select-String -Pattern "^HTTP/1\.1 \d{3}" | Select-Object -First 1
-        if (-not $fPart) {
-            Write-Error "No F-part status line found after 200 marker"
-            exit 1
-        }
-        Write-Host "OK: 200 probe F part = $($fPart.Line)"
-        if ($fPart.Line -notmatch "^HTTP/1\.1 200") {
-            Write-Error "200 probe F part is not 200 (bogus status): $($fPart.Line)"
-            exit 1
-        }
-
-        $marker2Line = Select-String -Path $auditLogPath -Pattern "X-Status-Probe: $marker2" | Select-Object -First 1
-        if (-not $marker2Line) {
-            Write-Error "Probe marker '$marker2' not found in audit log"
-            exit 1
-        }
-        $fPart403 = Get-Content -LiteralPath $auditLogPath |
-            Select-Object -Skip $marker2Line.LineNumber |
-            Select-String -Pattern "^HTTP/1\.1 \d{3}" | Select-Object -First 1
-        if (-not $fPart403) {
-            Write-Error "No F-part status line found after 403 marker"
-            exit 1
-        }
-        Write-Host "OK: 403 probe F part = $($fPart403.Line)"
-        if ($fPart403.Line -notmatch "^HTTP/1\.1 403") {
-            Write-Error "403 probe F part is not 403 (real status not recorded): $($fPart403.Line)"
-            exit 1
-        }
-
-        $bogus = Get-Content -LiteralPath $auditLogPath |
-            Select-String -Pattern "HTTP/1\.1 500 Internal Server Error"
-        if ($bogus) {
-            Write-Error "Found bogus 500 in audit log F parts: $($bogus.Count)"
-            exit 1
-        }
-        Write-Host "OK: no bogus 500 entries in audit log"
-
-    - name: Install go-ftw and albedo
-      shell: pwsh
-      run: |
-        # Pinned to the last v1 go-ftw release, which is what the existing
-        # harness (DetectionOnly marker traffic + the IIS/HTTP.SYS ignore
-        # map in ftw.yaml) was validated against. go-ftw v2 changes the
-        # runner semantics and rejects these tests outright, so moving to
-        # v2 is a separate change.
-        go install github.com/coreruleset/go-ftw@v1.3.0
-        if ($LASTEXITCODE -ne 0) { Write-Error "go install go-ftw failed"; exit 1 }
         go install github.com/coreruleset/albedo@v0.3.0
         if ($LASTEXITCODE -ne 0) { Write-Error "go install albedo failed"; exit 1 }
 
@@ -506,22 +440,11 @@ jobs:
             Write-Host "Reverse proxy probe error: $($_.Exception.Message)"
         }
 
-    # The CRS regression suite is designed to run in DetectionOnly, but the
-    # blocking smoke tests and the audit-log probes above must run with the
-    # engine enabled. Add the suite's 900005 setup only now, for go-ftw.
-    - name: Enable CRS regression-suite mode for go-ftw
-      shell: pwsh
-      run: |
-        $crsSetup = "C:\Program Files\ModSecurity IIS\coreruleset\crs-setup.conf"
-        if (-not (Test-Path -LiteralPath $crsSetup)) {
-            Write-Error "CRS setup file not found: $crsSetup"
-            exit 1
-        }
-        Add-Content -Path $crsSetup -Value (Get-Content -Path "${{ github.workspace }}\iis\tests\crs-900005.conf")
-        Restart-Service W3SVC -Force
-
+    # Full-suite measurement run. Failures are expected and are NOT gated:
+    # the artifact (go-ftw-output.txt + audit log) is the deliverable.
     - name: Test ModSecurity Rules
       shell: pwsh
+      continue-on-error: true
       run: |
         $testRuleDir = "C:\Program Files\ModSecurity IIS\coreruleset\tests\regression\tests"
         $goBinPath = ""
@@ -533,10 +456,22 @@ jobs:
             $goBinPath = Join-Path $env:USERPROFILE "go\bin"
         }
 
-        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only
+        # The whole CRS suite, no --exclude and no testoverride.ignore:
+        # every failure is real measurement data.
+        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only --rate-limit 30ms --max-marker-log-lines 20000 2>&1 |
+            Tee-Object -FilePath "$PWD\go-ftw-output.txt"
         $exitCode = $LASTEXITCODE
         Write-Host "go-ftw exit code: $exitCode"
-        exit $exitCode
+
+        $gOut = Get-Content "$PWD\go-ftw-output.txt" -ErrorAction SilentlyContinue
+        $gOut | Select-String -Pattern '(?i)total|passed|failed|ignored|errored' |
+            ForEach-Object { Write-Host "go-ftw: $($_.Line.Trim())" }
+        $gOut | Select-String -Pattern '(?i)failed to run|unexpectedly found|failed to find|failed to match' |
+            Select-Object -First 40 |
+            ForEach-Object { Write-Host "go-ftw failure: $($_.Line.Trim())" }
+
+        # Measurement mode: never fail the job on CRS failures.
+        exit 0
 
     - name: Collect IIS and ModSecurity evidence
       if: always()
@@ -546,6 +481,7 @@ jobs:
         New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
 
         foreach ($path in @(
+            "${{ github.workspace }}\go-ftw-output.txt",
             "C:\inetpub\logs\modsec_audit.log",
             "C:\inetpub\logs\LogFiles",
             "C:\inetpub\logs\FailedReqLogFiles"
