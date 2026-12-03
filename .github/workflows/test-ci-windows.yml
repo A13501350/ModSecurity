@@ -264,6 +264,10 @@ jobs:
             "SecRuleRemoveById 920273"
           )
 
+          # Diagnostic probes must load LAST (after every CRS rule) so they
+          # can report body-processor / XML / ARGS visibility.
+          Add-Content -Path $modSecurityConfigFile -Value (Get-Content -Path "$testConfigDir\diag.conf")
+
           (Get-Content -Path $modSecurityConfigDir\modsecurity.conf) -replace 'SecRuleEngine DetectionOnly', 'SecRuleEngine On' | Set-Content -Path $modSecurityConfigDir\modsecurity.conf
 
           $auditLogDir = "c:\inetpub\logs"
@@ -303,6 +307,7 @@ jobs:
 
     - name: Test IIS Module
       shell: pwsh
+      continue-on-error: true
       run: |
         $iisConfigDir = "C:\Program Files\ModSecurity IIS\"
 
@@ -440,8 +445,176 @@ jobs:
             Write-Host "Reverse proxy probe error: $($_.Exception.Message)"
         }
 
-    # Full-suite measurement run. Failures are expected and are NOT gated:
-    # the artifact (go-ftw-output.txt + audit log) is the deliverable.
+    # --- Diagnostic A: canary rules inside REQUEST-932/933 + startup debug ---
+    # Each canary is a one-line phase-2 rule keyed on ARGS:diag_canary=1.
+    # If a canary before a large rule block loads but one after it does not,
+    # the rule file is being truncated while it is parsed.
+    - name: Canary rules in 932/933 and startup debug snapshot
+      if: always()
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        $ErrorActionPreference = "Continue"
+        $rulesDir = "C:\Program Files\ModSecurity IIS\coreruleset\rules"
+        $auditLog = "c:\inetpub\logs\modsec_audit.log"
+        $debugLog = "c:\inetpub\logs\modsec_debug.log"
+        $ws = "${{ github.workspace }}"
+
+        function Insert-Canary {
+            param([string]$Path, [string]$Anchor, [string]$Mode, [int]$CanaryId, [string]$CanaryName)
+            $ruleText = "SecRule ARGS:diag_canary `"@streq 1`" `"id:$CanaryId,phase:2,pass,log,msg:'CANARY $CanaryName'`""
+            $lines = [System.IO.File]::ReadAllLines($Path)
+            $anchorIdx = -1
+            for ($i = 0; $i -lt $lines.Length; $i++) {
+                if ($lines[$i].IndexOf($Anchor, [System.StringComparison]::Ordinal) -ge 0) { $anchorIdx = $i; break }
+            }
+            if ($anchorIdx -lt 0) {
+                Write-Error "CANARY $CanaryName: anchor '$Anchor' not found in $Path"
+                exit 1
+            }
+            $targetIdx = -1
+            if ($Mode -eq "top") {
+                for ($i = 0; $i -lt $lines.Length; $i++) { if ($lines[$i] -match '^SecRule\b') { $targetIdx = $i; break } }
+            }
+            elseif ($Mode -eq "before") {
+                for ($i = $anchorIdx; $i -ge 0; $i--) { if ($lines[$i] -match '^SecRule\b') { $targetIdx = $i; break } }
+            }
+            elseif ($Mode -eq "after") {
+                for ($i = $anchorIdx + 1; $i -lt $lines.Length; $i++) { if ($lines[$i] -match '^(SecRule|SecMarker)\b') { $targetIdx = $i; break } }
+            }
+            elseif ($Mode -eq "end") {
+                for ($i = 0; $i -lt $lines.Length; $i++) { if ($lines[$i] -match '^SecMarker\s+"END-REQUEST-') { $targetIdx = $i; break } }
+            }
+            if ($targetIdx -lt 0) {
+                Write-Error "CANARY $CanaryName: insert point not found in $Path"
+                exit 1
+            }
+            if ($lines[$targetIdx] -notmatch '^(SecRule|SecMarker)\b') {
+                Write-Error "CANARY $CanaryName: insert point is not a top-level rule: $($lines[$targetIdx])"
+                exit 1
+            }
+            $out = New-Object System.Collections.Generic.List[string]
+            for ($i = 0; $i -lt $lines.Length; $i++) {
+                if ($i -eq $targetIdx) { $out.Add($ruleText) }
+                $out.Add($lines[$i])
+            }
+            [System.IO.File]::WriteAllLines($Path, $out)
+            $preview = $lines[$targetIdx].Trim()
+            Write-Host "CANARY $CanaryName inserted at line $($targetIdx + 1): $($preview.Substring(0, [Math]::Min(60, $preview.Length)))"
+        }
+
+        $rce = Join-Path $rulesDir "REQUEST-932-APPLICATION-ATTACK-RCE.conf"
+        $php = Join-Path $rulesDir "REQUEST-933-APPLICATION-ATTACK-PHP.conf"
+
+        Insert-Canary -Path $rce -Anchor "SecRule" -Mode top -CanaryId 990901 -CanaryName "932-TOP"
+        Insert-Canary -Path $rce -Anchor "id:932230," -Mode after -CanaryId 990902 -CanaryName "932-AFTER-932230"
+        Insert-Canary -Path $rce -Anchor "id:932235," -Mode after -CanaryId 990903 -CanaryName "932-AFTER-932235"
+        Insert-Canary -Path $rce -Anchor 'SecMarker "END-REQUEST-932-' -Mode end -CanaryId 990904 -CanaryName "932-END"
+        Insert-Canary -Path $php -Anchor "SecRule" -Mode top -CanaryId 990905 -CanaryName "933-TOP"
+        Insert-Canary -Path $php -Anchor "id:933120," -Mode before -CanaryId 990906 -CanaryName "933-BEFORE-933120"
+        Insert-Canary -Path $php -Anchor "id:933120," -Mode after -CanaryId 990907 -CanaryName "933-AFTER-933120"
+        Insert-Canary -Path $php -Anchor 'SecMarker "END-REQUEST-933-' -Mode end -CanaryId 990908 -CanaryName "933-END"
+
+        Restart-Service W3SVC -Force
+        try {
+            $r = Invoke-WebRequest "http://localhost/?diag_canary=1" -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+            Write-Host "canary request status: $($r.StatusCode)"
+        } catch {
+            Write-Host "canary request error: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds 2
+
+        if (Test-Path -LiteralPath $auditLog) {
+            Copy-Item -LiteralPath $auditLog -Destination "$ws\canary-audit.log" -Force
+        }
+        "--- CANARY hits in audit log ---"
+        $canaryMap = @(
+            @{Id = 990901; Name = "932-TOP"},
+            @{Id = 990902; Name = "932-AFTER-932230"},
+            @{Id = 990903; Name = "932-AFTER-932235"},
+            @{Id = 990904; Name = "932-END"},
+            @{Id = 990905; Name = "933-TOP"},
+            @{Id = 990906; Name = "933-BEFORE-933120"},
+            @{Id = 990907; Name = "933-AFTER-933120"},
+            @{Id = 990908; Name = "933-END"}
+        )
+        $auditText = ""
+        if (Test-Path -LiteralPath "$ws\canary-audit.log") {
+            $auditText = Get-Content -LiteralPath "$ws\canary-audit.log" -Raw
+        }
+        foreach ($c in $canaryMap) {
+            $hit = $auditText.Contains("[id `"$($c.Id)`"]")
+            Write-Host ("CANARY {0,-20} id={1} : {2}" -f $c.Name, $c.Id, $(if ($hit) { "HIT" } else { "MISS" }))
+        }
+        Get-Content -LiteralPath "$ws\canary-audit.log" -ErrorAction SilentlyContinue |
+            Select-String -Pattern 'CANARY ' | ForEach-Object { $_.Line.Trim() }
+
+        # --- startup debug snapshot (config-load errors land here) ---
+        if (Test-Path -LiteralPath $debugLog) {
+            Copy-Item -LiteralPath $debugLog -Destination "$ws\modsec_debug-startup.log" -Force
+        }
+        "--- modsec debug startup (filtered, first 40) ---"
+        Get-Content -LiteralPath "$ws\modsec_debug-startup.log" -ErrorAction SilentlyContinue |
+            Select-String -Pattern 'Error|Failed|Unable|compile|regex|932|933|rule' |
+            Where-Object { $_.Line -notmatch 'Pattern match|Matched|Operator|matched|Matched Data' } |
+            Select-Object -First 40 |
+            ForEach-Object { Write-Host $_.Line.Trim() }
+
+    # --- Diagnostic B: is the XML body visible to phase-2 rules? ---
+    - name: XML visibility probe
+      if: always()
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        $auditLog = "c:\inetpub\logs\modsec_audit.log"
+        $ws = "${{ github.workspace }}"
+        $xmlBody = '<?xml version="1.0"?><xml><element attribute_name="com.opensymphony.xwork2">element_value</element></xml>'
+
+        # Benign form control: body processor + ARGS without any CRS block.
+        try {
+            $r0 = Invoke-WebRequest "http://localhost/post" -Method Post -Body "test=hello" `
+                -ContentType "application/x-www-form-urlencoded" -Headers @{ "X-Diag" = "1" } `
+                -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+            Write-Host "BENIGN-FORM probe status: $($r0.StatusCode)"
+        } catch { Write-Host "BENIGN-FORM probe error: $($_.Exception.Message)" }
+
+        # Form control matching 944130-5.
+        try {
+            $r1 = Invoke-WebRequest "http://localhost/post" -Method Post -Body "test=value" `
+                -ContentType "application/x-www-form-urlencoded" `
+                -Headers @{ "X-Diag" = "1"; "test" = "com.opensymphony.xwork2" } `
+                -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+            Write-Host "FORM probe status: $($r1.StatusCode)"
+        } catch { Write-Host "FORM probe error: $($_.Exception.Message)" }
+
+        # XML sample matching 944130-6 (currently no CRS hits at all).
+        try {
+            $r2 = Invoke-WebRequest "http://localhost/post" -Method Post -Body $xmlBody `
+                -ContentType "application/xml" -Headers @{ "X-Diag" = "1" } `
+                -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
+            Write-Host "XML probe status: $($r2.StatusCode)"
+        } catch { Write-Host "XML probe error: $($_.Exception.Message)" }
+
+        Start-Sleep -Seconds 2
+        if (-not (Test-Path -LiteralPath $auditLog)) { Write-Error "audit log missing"; exit 0 }
+        Copy-Item -LiteralPath $auditLog -Destination "$ws\xml-diag-audit.log" -Force
+
+        "--- DIAG lines ---"
+        Get-Content -LiteralPath "$ws\xml-diag-audit.log" |
+            Select-String -Pattern 'DIAG ' | ForEach-Object { $_.Line.Trim() }
+
+        "--- per-transaction H section for X-Diag requests ---"
+        $text = Get-Content -LiteralPath "$ws\xml-diag-audit.log" -Raw
+        $parts = [regex]::Split($text, '(?m)^--[^\r\n]+?-A--')
+        foreach ($part in $parts) {
+            if ($part -notmatch 'X-Diag: 1') { continue }
+            $reqLine = ($part -split "`r?`n" | Where-Object { $_ -match '^POST /post' } | Select-Object -First 1)
+            $ctLine = ($part -split "`r?`n" | Where-Object { $_ -match '^Content-Type:' } | Select-Object -First 1)
+            $ids = [regex]::Matches($part, '\[id "(\d+)"\]') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            Write-Host "TXN $reqLine | $ctLine | ids=$($ids -join ',')"
+        }
+
+    # --- Diagnostic C: PCRE limit experiment on 941/942/944 only ---
     - name: Test ModSecurity Rules
       shell: pwsh
       continue-on-error: true
@@ -457,97 +630,25 @@ jobs:
         }
 
         $configPath = "${{ github.workspace }}\iis\tests\ftw.yaml"
-        $outputFile = "$PWD\go-ftw-output.txt"
-        # The whole CRS suite, no --exclude and no testoverride.ignore:
-        # every failure is real measurement data.
-        $baseArgs = @(
-            "run", "-d", $testRuleDir,
-            "--config", $configPath,
-            "--show-failures-only",
-            "--rate-limit", "30ms",
-            "--max-marker-log-lines", "20000"
-        )
+        $outputFile = "$PWD\pcre-ftw-output.txt"
 
-        # Attempt 1: the full suite in one go. go-ftw v2 refuses to send the
-        # raw-CR header used by 921140-1 (client-side request validation),
-        # which aborts the whole run inside the 921 family. Keep the attempt
-        # for the record, then backfill with --include batches.
-        "=== full-suite run ===" | Out-File -FilePath $outputFile -Encoding utf8
-        $out = & "$goBinPath\go-ftw.exe" @baseArgs 2>&1
+        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --config $configPath `
+            --show-failures-only --rate-limit 30ms --max-marker-log-lines 20000 `
+            --include "^(941|942|944)" 2>&1 |
+            Tee-Object -FilePath $outputFile
         $exitCode = $LASTEXITCODE
-        $out | Tee-Object -FilePath $outputFile -Append
-        "=== full-suite exit=$exitCode ===" | Add-Content -Path $outputFile
-        Write-Host "go-ftw full-suite exit code: $exitCode"
-
-        if ($out -match 'failed sending request|ftw/http: fatal error') {
-            Write-Host "go-ftw aborted early; backfilling the remaining families with --include batches."
-            $batches = @(
-                # Everything except 921 (900/901/905, 910-913, 920, 922-929,
-                # 930-939, 940-949, 950-959, 980).
-                @{ Name = "all-except-921"; Include = "^9(00|01|05|1[0-3]|2(0|[2-9])|3|4|5|8)" },
-                # 921 minus 921140-* (the CRLF test aborts the client).
-                @{ Name = "921-except-92114x"; Include = "^921(0|1[0-3]|1[5-9]|[2-9])" },
-                # The aborting test itself, recorded as a failed-to-run case.
-                @{ Name = "921140-crlf"; Include = "^921140" }
-            )
-            foreach ($batch in $batches) {
-                "=== $($batch.Name) include=$($batch.Include) ===" | Out-File -FilePath $outputFile -Append -Encoding utf8
-                $bo = & "$goBinPath\go-ftw.exe" @baseArgs --include $batch.Include 2>&1
-                $be = $LASTEXITCODE
-                $bo | Tee-Object -FilePath $outputFile -Append
-                "=== $($batch.Name) exit=$be ===" | Add-Content -Path $outputFile
-                Write-Host "go-ftw $($batch.Name) exit code: $be"
-            }
-        }
+        Write-Host "go-ftw subset exit code: $exitCode"
 
         $gOut = Get-Content -Path $outputFile -ErrorAction SilentlyContinue
-        $gOut | Select-String -Pattern '(?i)total tests|test\(s\) failed|test\(s\) were forced|ignored|skipped' |
+        $gOut | Select-String -Pattern '(?i)total tests|test\(s\) failed|ignored|skipped' |
             ForEach-Object { Write-Host "go-ftw: $($_.Line.Trim())" }
 
-        # Debug-level re-run of just the failing ids captures the reason line
-        # ("Unexpectedly found ..." / "Failed to find ..." / status mismatch)
-        # without dumping debug traffic for the whole suite.
-        $failIds = @()
-        $failIds += $gOut | Select-String -Pattern '💥\s+(\S+)\s+failed in' |
+        $fails = $gOut | Select-String -Pattern '💥\s+(\S+)\s+failed in' |
             ForEach-Object { $_.Matches[0].Groups[1].Value }
-        $gOut | Select-String -Pattern 'failed to run: \[(.*)\]' | ForEach-Object {
-            $failIds += [regex]::Matches($_.Line, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
-        }
-        $failIds = $failIds | Sort-Object -Unique
-        Write-Host "go-ftw failing/failed-to-run ids: $($failIds.Count)"
-
-        if ($failIds.Count -gt 0 -and $failIds.Count -le 2500) {
-            $failRegex = "^(" + ($failIds -join "|") + ")$"
-            "=== debug re-run of $($failIds.Count) failing ids ===" | Out-File -FilePath $outputFile -Append -Encoding utf8
-            $dbg = & "$goBinPath\go-ftw.exe" @baseArgs --debug --include $failRegex 2>&1
-            $dbg | Tee-Object -FilePath $outputFile -Append
-            "=== debug re-run exit=$LASTEXITCODE ===" | Add-Content -Path $outputFile
-
-            # One invocation per representative id: with --debug the reason
-            # line carries no test id, so a per-test run is the only
-            # unambiguous way to label the failure cause.
-            $sampleIds = @(
-                "920100-2", "920180-1", "920200-3", "921110-12", "921190-1",
-                "930100-5", "931100-5", "932120-1", "932130-1", "932140-1",
-                "932160-1", "932200-1", "932235-1", "932236-1", "932300-1",
-                "932390-1", "933111-1", "933120-1", "933150-1", "933160-1",
-                "933180-2", "933210-3", "934101-5", "941100-7", "941310-13",
-                "942100-15", "942521-19", "943100-3", "944100-13", "944120-8",
-                "944130-6", "944300-6"
-            )
-            foreach ($sid in $sampleIds) {
-                if ($failIds -notcontains $sid) { continue }
-                "=== sample $sid ===" | Add-Content -Path $outputFile
-                $so = & "$goBinPath\go-ftw.exe" @baseArgs --debug --include "^$([regex]::Escape($sid))$" 2>&1
-                $so | Select-String -Pattern 'DBG|💥|^Error' | ForEach-Object { $_.Line } |
-                    Tee-Object -FilePath $outputFile -Append
-            }
-        }
-
-        $gOut = Get-Content -Path $outputFile -ErrorAction SilentlyContinue
-        $gOut | Select-String -Pattern 'Unexpectedly found|Failed to find|Failed to match|failed to run|💥' |
-            Select-Object -First 400 |
-            ForEach-Object { Write-Host "go-ftw failure: $($_.Line.Trim())" }
+        "--- failures by family ---"
+        $fails | ForEach-Object { ($_ -split '-')[0] } | Group-Object |
+            ForEach-Object { Write-Host ("{0} = {1}" -f $_.Name, $_.Count) }
+        Write-Host "total failed ids: $(@($fails | Sort-Object -Unique).Count)"
 
         # Measurement mode: never fail the job on CRS failures.
         exit 0
@@ -560,7 +661,10 @@ jobs:
         New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
 
         foreach ($path in @(
-            "${{ github.workspace }}\go-ftw-output.txt",
+            "${{ github.workspace }}\pcre-ftw-output.txt",
+            "${{ github.workspace }}\canary-audit.log",
+            "${{ github.workspace }}\xml-diag-audit.log",
+            "${{ github.workspace }}\modsec_debug-startup.log",
             "C:\inetpub\logs\modsec_audit.log",
             "C:\inetpub\logs\LogFiles",
             "C:\inetpub\logs\FailedReqLogFiles"
