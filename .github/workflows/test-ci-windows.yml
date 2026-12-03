@@ -456,18 +456,77 @@ jobs:
             $goBinPath = Join-Path $env:USERPROFILE "go\bin"
         }
 
+        $configPath = "${{ github.workspace }}\iis\tests\ftw.yaml"
+        $outputFile = "$PWD\go-ftw-output.txt"
         # The whole CRS suite, no --exclude and no testoverride.ignore:
         # every failure is real measurement data.
-        & "$goBinPath\go-ftw.exe" run -d $testRuleDir --config "${{ github.workspace }}\iis\tests\ftw.yaml" --show-failures-only --rate-limit 30ms --max-marker-log-lines 20000 2>&1 |
-            Tee-Object -FilePath "$PWD\go-ftw-output.txt"
-        $exitCode = $LASTEXITCODE
-        Write-Host "go-ftw exit code: $exitCode"
+        $baseArgs = @(
+            "run", "-d", $testRuleDir,
+            "--config", $configPath,
+            "--show-failures-only",
+            "--rate-limit", "30ms",
+            "--max-marker-log-lines", "20000"
+        )
 
-        $gOut = Get-Content "$PWD\go-ftw-output.txt" -ErrorAction SilentlyContinue
-        $gOut | Select-String -Pattern '(?i)total|passed|failed|ignored|errored' |
+        # Attempt 1: the full suite in one go. go-ftw v2 refuses to send the
+        # raw-CR header used by 921140-1 (client-side request validation),
+        # which aborts the whole run inside the 921 family. Keep the attempt
+        # for the record, then backfill with --include batches.
+        "=== full-suite run ===" | Out-File -FilePath $outputFile -Encoding utf8
+        $out = & "$goBinPath\go-ftw.exe" @baseArgs 2>&1
+        $exitCode = $LASTEXITCODE
+        $out | Tee-Object -FilePath $outputFile -Append
+        "=== full-suite exit=$exitCode ===" | Add-Content -Path $outputFile
+        Write-Host "go-ftw full-suite exit code: $exitCode"
+
+        if ($out -match 'failed sending request|ftw/http: fatal error') {
+            Write-Host "go-ftw aborted early; backfilling the remaining families with --include batches."
+            $batches = @(
+                # Everything except 921 (900/901/905, 910-913, 920, 922-929,
+                # 930-939, 940-949, 950-959, 980).
+                @{ Name = "all-except-921"; Include = "^9(00|01|05|1[0-3]|2(0|[2-9])|3|4|5|8)" },
+                # 921 minus 921140-* (the CRLF test aborts the client).
+                @{ Name = "921-except-92114x"; Include = "^921(0|1[0-3]|1[5-9]|[2-9])" },
+                # The aborting test itself, recorded as a failed-to-run case.
+                @{ Name = "921140-crlf"; Include = "^921140" }
+            )
+            foreach ($batch in $batches) {
+                "=== $($batch.Name) include=$($batch.Include) ===" | Out-File -FilePath $outputFile -Append -Encoding utf8
+                $bo = & "$goBinPath\go-ftw.exe" @baseArgs --include $batch.Include 2>&1
+                $be = $LASTEXITCODE
+                $bo | Tee-Object -FilePath $outputFile -Append
+                "=== $($batch.Name) exit=$be ===" | Add-Content -Path $outputFile
+                Write-Host "go-ftw $($batch.Name) exit code: $be"
+            }
+        }
+
+        $gOut = Get-Content -Path $outputFile -ErrorAction SilentlyContinue
+        $gOut | Select-String -Pattern '(?i)total tests|test\(s\) failed|test\(s\) were forced|ignored|skipped' |
             ForEach-Object { Write-Host "go-ftw: $($_.Line.Trim())" }
-        $gOut | Select-String -Pattern '(?i)failed to run|unexpectedly found|failed to find|failed to match' |
-            Select-Object -First 40 |
+
+        # Debug-level re-run of just the failing ids captures the reason line
+        # ("Unexpectedly found ..." / "Failed to find ..." / status mismatch)
+        # without dumping debug traffic for the whole suite.
+        $failIds = @()
+        $failIds += $gOut | Select-String -Pattern '💥\s+(\S+)\s+failed in' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+        $gOut | Select-String -Pattern 'failed to run: \[(.*)\]' | ForEach-Object {
+            $failIds += [regex]::Matches($_.Line, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+        }
+        $failIds = $failIds | Sort-Object -Unique
+        Write-Host "go-ftw failing/failed-to-run ids: $($failIds.Count)"
+
+        if ($failIds.Count -gt 0 -and $failIds.Count -le 500) {
+            $failRegex = "^(" + ($failIds -join "|") + ")$"
+            "=== debug re-run of $($failIds.Count) failing ids ===" | Out-File -FilePath $outputFile -Append -Encoding utf8
+            $dbg = & "$goBinPath\go-ftw.exe" @baseArgs --debug --include $failRegex 2>&1
+            $dbg | Tee-Object -FilePath $outputFile -Append
+            "=== debug re-run exit=$LASTEXITCODE ===" | Add-Content -Path $outputFile
+        }
+
+        $gOut = Get-Content -Path $outputFile -ErrorAction SilentlyContinue
+        $gOut | Select-String -Pattern 'Unexpectedly found|Failed to find|Failed to match|failed to run|💥' |
+            Select-Object -First 400 |
             ForEach-Object { Write-Host "go-ftw failure: $($_.Line.Trim())" }
 
         # Measurement mode: never fail the job on CRS failures.
