@@ -392,8 +392,6 @@ struct modsec_rec {
     char		*msc_full_request_buffer;
     int			msc_full_request_length;
 
-    char                *multipart_filename;
-    char                *multipart_name;
     multipart_data      *mpd;                        /* MULTIPART processor data structure */
 
     xml_data            *xml;                        /* XML processor data structure       */
@@ -719,6 +717,10 @@ int msr_global_mutex_unlock(modsec_rec* msr, apr_global_mutex_t* lock, const cha
 msc_engine DSOLOCAL *modsecurity_create(apr_pool_t *mp, int processing_mode);
 
 int DSOLOCAL modsecurity_init(msc_engine *msce, apr_pool_t *mp);
+
+#ifdef WITH_CURL
+void DSOLOCAL modsecurity_curl_global_init(apr_pool_t *mp);
+#endif
 
 void DSOLOCAL modsecurity_child_init(msc_engine *msce);
 
