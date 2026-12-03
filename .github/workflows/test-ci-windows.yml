@@ -469,7 +469,7 @@ jobs:
                 if ($lines[$i].IndexOf($Anchor, [System.StringComparison]::Ordinal) -ge 0) { $anchorIdx = $i; break }
             }
             if ($anchorIdx -lt 0) {
-                Write-Error "CANARY $CanaryName: anchor '$Anchor' not found in $Path"
+                Write-Error "CANARY ${CanaryName}: anchor '$Anchor' not found in $Path"
                 exit 1
             }
             $targetIdx = -1
@@ -486,11 +486,11 @@ jobs:
                 for ($i = 0; $i -lt $lines.Length; $i++) { if ($lines[$i] -match '^SecMarker\s+"END-REQUEST-') { $targetIdx = $i; break } }
             }
             if ($targetIdx -lt 0) {
-                Write-Error "CANARY $CanaryName: insert point not found in $Path"
+                Write-Error "CANARY ${CanaryName}: insert point not found in $Path"
                 exit 1
             }
             if ($lines[$targetIdx] -notmatch '^(SecRule|SecMarker)\b') {
-                Write-Error "CANARY $CanaryName: insert point is not a top-level rule: $($lines[$targetIdx])"
+                Write-Error "CANARY ${CanaryName}: insert point is not a top-level rule: $($lines[$targetIdx])"
                 exit 1
             }
             $out = New-Object System.Collections.Generic.List[string]
