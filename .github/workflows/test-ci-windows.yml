@@ -515,6 +515,18 @@ jobs:
         Insert-Canary -Path $php -Anchor "id:933120," -Mode after -CanaryId 990907 -CanaryName "933-AFTER-933120"
         Insert-Canary -Path $php -Anchor 'SecMarker "END-REQUEST-933-' -Mode end -CanaryId 990908 -CanaryName "933-END"
 
+        # Extra probe file inside the CRS rules dir: @pmFromFile resolves a
+        # relative data file against the rule file's own directory, so only a
+        # file living next to java-classes.data can replicate 944130.
+        $probeConf = Join-Path $rulesDir "zzz-diag-pm.conf"
+        $probeLines = @(
+            "SecRule XML://@* `"@pmFromFile java-classes.data`" `"id:990936,phase:2,pass,log,msg:'DIAG xmlattr pmFromFile hit var=%{MATCHED_VAR_NAME}'`"",
+            "SecRule ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_BODY|REQUEST_FILENAME|REQUEST_HEADERS|!REQUEST_HEADERS:Cookie|XML:/*|XML://@* `"@pmFromFile java-classes.data`" `"id:990937,phase:2,pass,log,msg:'DIAG fulltarget pmFromFile hit var=%{MATCHED_VAR_NAME}'`"",
+            "SecRule ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_BODY|REQUEST_FILENAME|REQUEST_HEADERS|XML:/*|XML://@* `"@pmFromFile java-classes.data`" `"id:990938,phase:2,pass,log,msg:'DIAG noexcl pmFromFile hit var=%{MATCHED_VAR_NAME}'`""
+        )
+        Set-Content -Path $probeConf -Value $probeLines -Encoding Ascii
+        Write-Host "wrote probe rules: $probeConf"
+
         Restart-Service W3SVC -Force
         try {
             $r = Invoke-WebRequest "http://localhost/?diag_canary=1" -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 30
